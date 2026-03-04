@@ -363,7 +363,13 @@ const handler: MomHandler = {
 				}
 			}
 		} catch (err) {
-			log.logWarning(`[${event.channel}] Run error`, err instanceof Error ? err.message : String(err));
+			const message = err instanceof Error ? err.message : String(err);
+			log.logWarning(`[${event.channel}] Run error`, message);
+			try {
+				await bot.postMessage(event.channel, `Error: ${message}`);
+			} catch {
+				// ignore secondary post error
+			}
 		} finally {
 			state.running = false;
 		}
