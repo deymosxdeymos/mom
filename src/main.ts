@@ -171,16 +171,8 @@ function createTelegramContext(event: TelegramEvent, bot: TelegramBot, state: Ch
 			await updatePromise;
 		},
 
-		setTyping: async (isTyping: boolean) => {
-			if (isTyping && !messageTs) {
-				updatePromise = updatePromise.then(async () => {
-					if (!messageTs) {
-						accumulatedText = eventFilename ? `Starting event: ${eventFilename}` : "Thinking";
-						messageTs = await bot.postMessage(event.channel, accumulatedText + workingIndicator);
-					}
-				});
-				await updatePromise;
-			}
+		setTyping: async (_isTyping: boolean) => {
+			// Intentionally disabled: don't post placeholder "Thinking..." messages.
 		},
 
 		uploadFile: async (filePath: string, title?: string) => {
