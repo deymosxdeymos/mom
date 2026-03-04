@@ -66,6 +66,7 @@ Options:
 |----------|-------------|
 | `MOM_TELEGRAM_BOT_TOKEN` | Telegram bot token from BotFather |
 | `MOM_TELEGRAM_TRIGGER_MODE` | Optional: `mentions` (default) or `all` for group trigger behavior |
+| `MOM_TELEGRAM_REPLAY_PENDING` | Optional: `true/1` to replay pending updates on startup (default drains backlog) |
 | `ANTHROPIC_API_KEY` | Optional Anthropic API key |
 
 ## Notes
@@ -77,6 +78,6 @@ Options:
 ## Development
 
 ```bash
-cd packages/mom
+cd /home/deymos/clones/mom-telegram
 npm run dev
 ```

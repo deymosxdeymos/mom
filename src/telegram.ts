@@ -7,7 +7,7 @@ import type { Attachment, ChannelStore } from "./store.js";
 // Types
 // ============================================================================
 
-export interface SlackEvent {
+export interface TelegramEvent {
 	type: "mention" | "dm";
 	channel: string;
 	ts: string;
@@ -18,13 +18,13 @@ export interface SlackEvent {
 	attachments?: Attachment[];
 }
 
-export interface SlackUser {
+export interface TelegramChatUser {
 	id: string;
 	userName: string;
 	displayName: string;
 }
 
-export interface SlackChannel {
+export interface TelegramChannel {
 	id: string;
 	name: string;
 }
@@ -41,7 +41,7 @@ export interface UserInfo {
 	displayName: string;
 }
 
-export interface SlackContext {
+export interface TelegramContext {
 	message: {
 		text: string;
 		rawText: string;
@@ -74,13 +74,13 @@ export interface MomHandler {
 	 * Called only when isRunning() returned false for user messages.
 	 * Events always queue and pass isEvent=true.
 	 */
-	handleEvent(event: SlackEvent, slack: SlackBot, isEvent?: boolean): Promise<void>;
+	handleEvent(event: TelegramEvent, bot: TelegramBot, isEvent?: boolean): Promise<void>;
 
 	/**
 	 * Handle stop command (ASYNC)
 	 * Called when user says "stop" while mom is running
 	 */
-	handleStop(channelId: string, slack: SlackBot): Promise<void>;
+	handleStop(channelId: string, bot: TelegramBot): Promise<void>;
 }
 
 interface TelegramApiResponse<T> {
@@ -197,12 +197,12 @@ class ChannelQueue {
 }
 
 // ============================================================================
-// Telegram-backed bot (keeps SlackBot name for compatibility with existing code)
+// Telegram bot transport
 // ============================================================================
 
 type TriggerMode = "mentions" | "all";
 
-export class SlackBot {
+export class TelegramBot {
 	private handler: MomHandler;
 	private workingDir: string;
 	private store: ChannelStore;
@@ -212,18 +212,25 @@ export class SlackBot {
 	private botUserId: string | null = null;
 	private botUserName: string | null = null;
 
-	private users = new Map<string, SlackUser>();
-	private channels = new Map<string, SlackChannel>();
+	private users = new Map<string, TelegramChatUser>();
+	private channels = new Map<string, TelegramChannel>();
 	private queues = new Map<string, ChannelQueue>();
 
 	private updateOffset = 0;
 	private polling = false;
 	private triggerMode: TriggerMode;
+	private replayPending: boolean;
 	private writeChain: Promise<void> = Promise.resolve();
 
 	constructor(
 		handler: MomHandler,
-		config: { botToken: string; workingDir: string; store: ChannelStore; triggerMode?: TriggerMode },
+		config: {
+			botToken: string;
+			workingDir: string;
+			store: ChannelStore;
+			triggerMode?: TriggerMode;
+			replayPending?: boolean;
+		},
 	) {
 		this.handler = handler;
 		this.workingDir = config.workingDir;
@@ -232,6 +239,7 @@ export class SlackBot {
 		this.apiBase = `https://api.telegram.org/bot${this.botToken}`;
 		this.fileApiBase = `https://api.telegram.org/file/bot${this.botToken}`;
 		this.triggerMode = config.triggerMode ?? "mentions";
+		this.replayPending = config.replayPending ?? false;
 	}
 
 	// ==========================================================================
@@ -243,7 +251,11 @@ export class SlackBot {
 		this.botUserId = String(me.id);
 		this.botUserName = me.username || null;
 
-		await this.drainPendingUpdates();
+		if (this.replayPending) {
+			log.logInfo("Replay mode enabled: processing pending Telegram updates");
+		} else {
+			await this.drainPendingUpdates();
+		}
 
 		this.polling = true;
 		void this.pollLoop();
@@ -253,19 +265,19 @@ export class SlackBot {
 		log.logConnected();
 	}
 
-	getUser(userId: string): SlackUser | undefined {
+	getUser(userId: string): TelegramChatUser | undefined {
 		return this.users.get(userId);
 	}
 
-	getChannel(channelId: string): SlackChannel | undefined {
+	getChannel(channelId: string): TelegramChannel | undefined {
 		return this.channels.get(channelId);
 	}
 
-	getAllUsers(): SlackUser[] {
+	getAllUsers(): TelegramChatUser[] {
 		return Array.from(this.users.values());
 	}
 
-	getAllChannels(): SlackChannel[] {
+	getAllChannels(): TelegramChannel[] {
 		return Array.from(this.channels.values());
 	}
 
@@ -355,7 +367,7 @@ export class SlackBot {
 	 * Enqueue an event for processing. Always queues (no "already working" rejection).
 	 * Returns true if enqueued, false if queue is full (max 5).
 	 */
-	enqueueEvent(event: SlackEvent): boolean {
+	enqueueEvent(event: TelegramEvent): boolean {
 		const queue = this.getQueue(event.channel);
 		if (queue.size() >= 5) {
 			log.logWarning(`Event queue full for ${event.channel}, discarding: ${event.text.substring(0, 50)}`);
@@ -456,7 +468,7 @@ export class SlackBot {
 		const shouldTrigger = isDM || this.triggerMode === "all" || isMention;
 		const normalizedText = this.normalizeText(rawText);
 
-		const slackEvent: SlackEvent = {
+		const telegramEvent: TelegramEvent = {
 			type: isDM ? "dm" : "mention",
 			channel: String(message.chat.id),
 			ts: `${message.date}.${String(message.message_id).padStart(6, "0")}`,
@@ -466,32 +478,32 @@ export class SlackBot {
 		};
 
 		// Log all human messages (including channel chatter)
-		slackEvent.attachments = this.logUserMessage(slackEvent);
+		telegramEvent.attachments = this.logUserMessage(telegramEvent);
 
 		if (!shouldTrigger) return;
 
 		if (this.isStopCommand(rawText) || this.isStopCommand(normalizedText)) {
-			if (this.handler.isRunning(slackEvent.channel)) {
-				void this.handler.handleStop(slackEvent.channel, this);
+			if (this.handler.isRunning(telegramEvent.channel)) {
+				void this.handler.handleStop(telegramEvent.channel, this);
 			} else {
-				void this.postMessage(slackEvent.channel, "_Nothing running_");
+				void this.postMessage(telegramEvent.channel, "_Nothing running_");
 			}
 			return;
 		}
 
-		if (this.handler.isRunning(slackEvent.channel)) {
-			void this.postMessage(slackEvent.channel, "_Already working. Say `stop` to cancel._");
+		if (this.handler.isRunning(telegramEvent.channel)) {
+			void this.postMessage(telegramEvent.channel, "_Already working. Say `stop` to cancel._");
 			return;
 		}
 
-		this.getQueue(slackEvent.channel).enqueue(() => this.handler.handleEvent(slackEvent, this));
+		this.getQueue(telegramEvent.channel).enqueue(() => this.handler.handleEvent(telegramEvent, this));
 	}
 
 	/**
 	 * Log a user message to log.jsonl (SYNC)
 	 * Downloads attachments in background via store
 	 */
-	private logUserMessage(event: SlackEvent): Attachment[] {
+	private logUserMessage(event: TelegramEvent): Attachment[] {
 		const user = this.users.get(event.user);
 		const attachments = event.files ? this.store.processAttachments(event.channel, event.files, event.ts) : [];
 		this.logToFile(event.channel, {
