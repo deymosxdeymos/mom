@@ -13,12 +13,9 @@
 		"CHANGELOG.md"
 	],
 	"scripts": {
-		"clean": "rm -rf dist .snapshots",
+		"clean": "rm -rf dist",
 		"build": "tsgo -p tsconfig.build.json && chmod +x dist/main.js",
 		"dev": "tsgo -p tsconfig.build.json --watch --preserveWatchOutput",
-		"snapshot:build": "npm run build && mkdir -p .snapshots && node --snapshot-blob .snapshots/mom.blob --build-snapshot scripts/snapshot-build.cjs",
-		"snapshot:run": "node --snapshot-blob .snapshots/mom.blob --",
-		"bench:startup": "node scripts/bench-startup.cjs",
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {

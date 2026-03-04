@@ -76,19 +76,6 @@ Options:
 - Use Docker sandbox mode unless you intentionally want host execution.
 - See `MIGRATION.md` for Slack→Telegram parity details.
 
-## Node snapshot (experimental)
-
-You can build a Node startup snapshot blob and run mom from it.
-
-```bash
-npm run snapshot:build
-npm run snapshot:run -- --sandbox=docker:mom-sandbox ./data
-```
-
-Notes:
-- Build the snapshot from the same project root where you'll run it.
-- Keep env vars (e.g. `MOM_TELEGRAM_BOT_TOKEN`) set at runtime as usual.
-
 ## Development
 
 ```bash
