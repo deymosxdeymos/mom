@@ -292,13 +292,20 @@ export class TelegramBot {
 	}
 
 	async updateMessage(channel: string, ts: string, text: string): Promise<void> {
-		await this.enqueueWrite(() =>
-			this.apiCall("editMessageText", {
-				chat_id: this.toChatId(channel),
-				message_id: Number(ts),
-				text,
-			}),
-		);
+		try {
+			await this.enqueueWrite(() =>
+				this.apiCall("editMessageText", {
+					chat_id: this.toChatId(channel),
+					message_id: Number(ts),
+					text,
+				}),
+			);
+		} catch (err) {
+			if (err instanceof TelegramApiError && err.message.toLowerCase().includes("message is not modified")) {
+				return;
+			}
+			throw err;
+		}
 	}
 
 	async deleteMessage(channel: string, ts: string): Promise<void> {
@@ -486,13 +493,13 @@ export class TelegramBot {
 			if (this.handler.isRunning(telegramEvent.channel)) {
 				void this.handler.handleStop(telegramEvent.channel, this);
 			} else {
-				void this.postMessage(telegramEvent.channel, "_Nothing running_");
+				void this.postMessage(telegramEvent.channel, "Nothing running");
 			}
 			return;
 		}
 
 		if (this.handler.isRunning(telegramEvent.channel)) {
-			void this.postMessage(telegramEvent.channel, "_Already working. Say `stop` to cancel._");
+			void this.postMessage(telegramEvent.channel, "Already working. Say stop to cancel.");
 			return;
 		}
 

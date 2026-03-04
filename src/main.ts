@@ -175,7 +175,7 @@ function createTelegramContext(event: TelegramEvent, bot: TelegramBot, state: Ch
 			if (isTyping && !messageTs) {
 				updatePromise = updatePromise.then(async () => {
 					if (!messageTs) {
-						accumulatedText = eventFilename ? `_Starting event: ${eventFilename}_` : "_Thinking_";
+						accumulatedText = eventFilename ? `Starting event: ${eventFilename}` : "Thinking";
 						messageTs = await bot.postMessage(event.channel, accumulatedText + workingIndicator);
 					}
 				});
@@ -331,10 +331,10 @@ const handler: MomHandler = {
 		if (state?.running) {
 			state.stopRequested = true;
 			state.runner.abort();
-			const ts = await bot.postMessage(channelId, "_Stopping..._");
+			const ts = await bot.postMessage(channelId, "Stopping...");
 			state.stopMessageTs = ts; // Save for updating later
 		} else {
-			await bot.postMessage(channelId, "_Nothing running_");
+			await bot.postMessage(channelId, "Nothing running");
 		}
 	},
 
@@ -364,10 +364,10 @@ const handler: MomHandler = {
 
 			if (result.stopReason === "aborted" && state.stopRequested) {
 				if (state.stopMessageTs) {
-					await bot.updateMessage(event.channel, state.stopMessageTs, "_Stopped_");
+					await bot.updateMessage(event.channel, state.stopMessageTs, "Stopped");
 					state.stopMessageTs = undefined;
 				} else {
-					await bot.postMessage(event.channel, "_Stopped_");
+					await bot.postMessage(event.channel, "Stopped");
 				}
 			}
 		} catch (err) {

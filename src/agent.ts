@@ -597,7 +597,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			});
 
 			log.logToolStart(logCtx, agentEvent.toolName, label, agentEvent.args as Record<string, unknown>);
-			queue.enqueue(() => ctx.respond(`_→ ${label}_`, false), "tool label");
+			queue.enqueue(() => ctx.respond(`→ ${label}`, false), "tool label");
 		} else if (event.type === "tool_execution_end") {
 			const agentEvent = event as AgentEvent & { type: "tool_execution_end" };
 			const resultStr = extractToolResultText(agentEvent.result);
@@ -627,7 +627,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			queue.enqueueMessage(threadMessage, "thread", "tool result thread", false);
 
 			if (agentEvent.isError) {
-				queue.enqueue(() => ctx.respond(`_Error: ${truncate(resultStr, 200)}_`, false), "tool error");
+				queue.enqueue(() => ctx.respond(`Error: ${truncate(resultStr, 200)}`, false), "tool error");
 			}
 		} else if (event.type === "message_start") {
 			const agentEvent = event as AgentEvent & { type: "message_start" };
@@ -673,8 +673,8 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 
 				for (const thinking of thinkingParts) {
 					log.logThinking(logCtx, thinking);
-					queue.enqueueMessage(`_${thinking}_`, "main", "thinking main");
-					queue.enqueueMessage(`_${thinking}_`, "thread", "thinking thread", false);
+					queue.enqueueMessage(thinking, "main", "thinking main");
+					queue.enqueueMessage(thinking, "thread", "thinking thread", false);
 				}
 
 				if (text.trim()) {
@@ -685,7 +685,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			}
 		} else if (event.type === "auto_compaction_start") {
 			log.logInfo(`Auto-compaction started (reason: ${(event as any).reason})`);
-			queue.enqueue(() => ctx.respond("_Compacting context..._", false), "compaction start");
+			queue.enqueue(() => ctx.respond("Compacting context...", false), "compaction start");
 		} else if (event.type === "auto_compaction_end") {
 			const compEvent = event as any;
 			if (compEvent.result) {
@@ -697,7 +697,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			const retryEvent = event as any;
 			log.logWarning(`Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})`, retryEvent.errorMessage);
 			queue.enqueue(
-				() => ctx.respond(`_Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})..._`, false),
+				() => ctx.respond(`Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})...`, false),
 				"retry",
 			);
 		}
@@ -713,7 +713,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 		while (remaining.length > 0) {
 			const chunk = remaining.substring(0, TELEGRAM_MAX_LENGTH - 50);
 			remaining = remaining.substring(TELEGRAM_MAX_LENGTH - 50);
-			const suffix = remaining.length > 0 ? `\n_(continued ${partNum}...)_` : "";
+			const suffix = remaining.length > 0 ? `\n(continued ${partNum}...)` : "";
 			parts.push(chunk + suffix);
 			partNum++;
 		}
@@ -793,7 +793,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 							const errMsg = err instanceof Error ? err.message : String(err);
 							log.logWarning(`Telegram API error (${errorContext})`, errMsg);
 							try {
-								await ctx.respondInThread(`_Error: ${errMsg}_`);
+								await ctx.respondInThread(`Error: ${errMsg}`);
 							} catch {
 								// Ignore
 							}
@@ -869,8 +869,8 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			// Handle error case - update main message and post error to thread
 			if (runState.stopReason === "error" && runState.errorMessage) {
 				try {
-					await ctx.replaceMessage("_Sorry, something went wrong_");
-					await ctx.respondInThread(`_Error: ${runState.errorMessage}_`);
+					await ctx.replaceMessage("Sorry, something went wrong");
+					await ctx.respondInThread(`Error: ${runState.errorMessage}`);
 				} catch (err) {
 					const errMsg = err instanceof Error ? err.message : String(err);
 					log.logWarning("Failed to post error message", errMsg);
@@ -898,7 +898,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 					try {
 						const mainText =
 							finalText.length > TELEGRAM_MAX_LENGTH
-								? `${finalText.substring(0, TELEGRAM_MAX_LENGTH - 50)}\n\n_(see thread for full response)_`
+								? `${finalText.substring(0, TELEGRAM_MAX_LENGTH - 50)}\n\n(see thread for full response)`
 								: finalText;
 						await ctx.replaceMessage(mainText);
 					} catch (err) {
