@@ -1,4 +1,6 @@
 data/
 node_modules/
 dist/
+.env.local
+.envrc
 *.log
