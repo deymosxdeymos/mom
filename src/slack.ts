@@ -1,0 +1,636 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
+import { basename, join } from "path";
+import * as log from "./log.js";
+import type { Attachment, ChannelStore } from "./store.js";
+
+// ============================================================================
+// Types
+// ============================================================================
+
+export interface SlackEvent {
+	type: "mention" | "dm";
+	channel: string;
+	ts: string;
+	user: string;
+	text: string;
+	files?: Array<{ name?: string; url_private_download?: string; url_private?: string }>;
+	/** Processed attachments with local paths (populated after logUserMessage) */
+	attachments?: Attachment[];
+}
+
+export interface SlackUser {
+	id: string;
+	userName: string;
+	displayName: string;
+}
+
+export interface SlackChannel {
+	id: string;
+	name: string;
+}
+
+// Types used by agent.ts
+export interface ChannelInfo {
+	id: string;
+	name: string;
+}
+
+export interface UserInfo {
+	id: string;
+	userName: string;
+	displayName: string;
+}
+
+export interface SlackContext {
+	message: {
+		text: string;
+		rawText: string;
+		user: string;
+		userName?: string;
+		channel: string;
+		ts: string;
+		attachments: Array<{ local: string }>;
+	};
+	channelName?: string;
+	channels: ChannelInfo[];
+	users: UserInfo[];
+	respond: (text: string, shouldLog?: boolean) => Promise<void>;
+	replaceMessage: (text: string) => Promise<void>;
+	respondInThread: (text: string) => Promise<void>;
+	setTyping: (isTyping: boolean) => Promise<void>;
+	uploadFile: (filePath: string, title?: string) => Promise<void>;
+	setWorking: (working: boolean) => Promise<void>;
+	deleteMessage: () => Promise<void>;
+}
+
+export interface MomHandler {
+	/**
+	 * Check if channel is currently running (SYNC)
+	 */
+	isRunning(channelId: string): boolean;
+
+	/**
+	 * Handle an event that triggers mom (ASYNC)
+	 * Called only when isRunning() returned false for user messages.
+	 * Events always queue and pass isEvent=true.
+	 */
+	handleEvent(event: SlackEvent, slack: SlackBot, isEvent?: boolean): Promise<void>;
+
+	/**
+	 * Handle stop command (ASYNC)
+	 * Called when user says "stop" while mom is running
+	 */
+	handleStop(channelId: string, slack: SlackBot): Promise<void>;
+}
+
+interface TelegramApiResponse<T> {
+	ok: boolean;
+	result?: T;
+	description?: string;
+}
+
+interface TelegramUser {
+	id: number;
+	is_bot?: boolean;
+	username?: string;
+	first_name?: string;
+	last_name?: string;
+}
+
+interface TelegramChat {
+	id: number;
+	type: "private" | "group" | "supergroup" | "channel";
+	title?: string;
+	username?: string;
+	first_name?: string;
+	last_name?: string;
+}
+
+interface TelegramMessageEntity {
+	offset: number;
+	length: number;
+	type: string;
+	user?: TelegramUser;
+}
+
+interface TelegramFile {
+	file_id: string;
+	file_path?: string;
+	file_name?: string;
+}
+
+interface TelegramPhotoSize {
+	file_id: string;
+	file_size?: number;
+}
+
+interface TelegramMessage {
+	message_id: number;
+	date: number;
+	chat: TelegramChat;
+	from?: TelegramUser;
+	text?: string;
+	caption?: string;
+	entities?: TelegramMessageEntity[];
+	caption_entities?: TelegramMessageEntity[];
+	reply_to_message?: TelegramMessage;
+	document?: TelegramFile;
+	photo?: TelegramPhotoSize[];
+	video?: TelegramFile;
+	audio?: TelegramFile;
+	voice?: TelegramFile;
+	animation?: TelegramFile;
+}
+
+interface TelegramUpdate {
+	update_id: number;
+	message?: TelegramMessage;
+}
+
+// ============================================================================
+// Per-channel queue for sequential processing
+// ============================================================================
+
+type QueuedWork = () => Promise<void>;
+
+class ChannelQueue {
+	private queue: QueuedWork[] = [];
+	private processing = false;
+
+	enqueue(work: QueuedWork): void {
+		this.queue.push(work);
+		this.processNext();
+	}
+
+	size(): number {
+		return this.queue.length;
+	}
+
+	private async processNext(): Promise<void> {
+		if (this.processing || this.queue.length === 0) return;
+		this.processing = true;
+		const work = this.queue.shift()!;
+		try {
+			await work();
+		} catch (err) {
+			log.logWarning("Queue error", err instanceof Error ? err.message : String(err));
+		}
+		this.processing = false;
+		this.processNext();
+	}
+}
+
+// ============================================================================
+// Telegram-backed bot (keeps SlackBot name for compatibility with existing code)
+// ============================================================================
+
+export class SlackBot {
+	private handler: MomHandler;
+	private workingDir: string;
+	private store: ChannelStore;
+	private botToken: string;
+	private apiBase: string;
+	private fileApiBase: string;
+	private botUserId: string | null = null;
+	private botUserName: string | null = null;
+
+	private users = new Map<string, SlackUser>();
+	private channels = new Map<string, SlackChannel>();
+	private queues = new Map<string, ChannelQueue>();
+
+	private updateOffset = 0;
+	private polling = false;
+
+	constructor(
+		handler: MomHandler,
+		config: { botToken: string; workingDir: string; store: ChannelStore },
+	) {
+		this.handler = handler;
+		this.workingDir = config.workingDir;
+		this.store = config.store;
+		this.botToken = config.botToken;
+		this.apiBase = `https://api.telegram.org/bot${this.botToken}`;
+		this.fileApiBase = `https://api.telegram.org/file/bot${this.botToken}`;
+	}
+
+	// ==========================================================================
+	// Public API
+	// ==========================================================================
+
+	async start(): Promise<void> {
+		const me = await this.apiCall<TelegramUser>("getMe");
+		this.botUserId = String(me.id);
+		this.botUserName = me.username || null;
+
+		await this.drainPendingUpdates();
+
+		this.polling = true;
+		void this.pollLoop();
+
+		log.logInfo(`Connected as @${this.botUserName || "bot"}`);
+		log.logConnected();
+	}
+
+	getUser(userId: string): SlackUser | undefined {
+		return this.users.get(userId);
+	}
+
+	getChannel(channelId: string): SlackChannel | undefined {
+		return this.channels.get(channelId);
+	}
+
+	getAllUsers(): SlackUser[] {
+		return Array.from(this.users.values());
+	}
+
+	getAllChannels(): SlackChannel[] {
+		return Array.from(this.channels.values());
+	}
+
+	async postMessage(channel: string, text: string): Promise<string> {
+		const result = await this.apiCall<TelegramMessage>("sendMessage", {
+			chat_id: this.toChatId(channel),
+			text,
+		});
+		return String(result.message_id);
+	}
+
+	async updateMessage(channel: string, ts: string, text: string): Promise<void> {
+		await this.apiCall("editMessageText", {
+			chat_id: this.toChatId(channel),
+			message_id: Number(ts),
+			text,
+		});
+	}
+
+	async deleteMessage(channel: string, ts: string): Promise<void> {
+		await this.apiCall("deleteMessage", {
+			chat_id: this.toChatId(channel),
+			message_id: Number(ts),
+		});
+	}
+
+	async postInThread(channel: string, threadTs: string, text: string): Promise<string> {
+		const result = await this.apiCall<TelegramMessage>("sendMessage", {
+			chat_id: this.toChatId(channel),
+			reply_to_message_id: Number(threadTs),
+			text,
+		});
+		return String(result.message_id);
+	}
+
+	async uploadFile(channel: string, filePath: string, title?: string): Promise<void> {
+		const fileName = title || basename(filePath);
+		const fileContent = readFileSync(filePath);
+
+		const form = new FormData();
+		form.append("chat_id", String(this.toChatId(channel)));
+		form.append("document", new Blob([fileContent]), fileName);
+		if (title) {
+			form.append("caption", title);
+		}
+
+		await this.apiCallForm("sendDocument", form);
+	}
+
+	/**
+	 * Log a message to log.jsonl (SYNC)
+	 * This is the ONLY place messages are written to log.jsonl
+	 */
+	logToFile(channel: string, entry: object): void {
+		const dir = join(this.workingDir, channel);
+		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+		appendFileSync(join(dir, "log.jsonl"), `${JSON.stringify(entry)}\n`);
+	}
+
+	/**
+	 * Log a bot response to log.jsonl
+	 */
+	logBotResponse(channel: string, text: string, ts: string): void {
+		this.logToFile(channel, {
+			date: new Date().toISOString(),
+			ts,
+			user: "bot",
+			text,
+			attachments: [],
+			isBot: true,
+		});
+	}
+
+	// ==========================================================================
+	// Events Integration
+	// ==========================================================================
+
+	/**
+	 * Enqueue an event for processing. Always queues (no "already working" rejection).
+	 * Returns true if enqueued, false if queue is full (max 5).
+	 */
+	enqueueEvent(event: SlackEvent): boolean {
+		const queue = this.getQueue(event.channel);
+		if (queue.size() >= 5) {
+			log.logWarning(`Event queue full for ${event.channel}, discarding: ${event.text.substring(0, 50)}`);
+			return false;
+		}
+		log.logInfo(`Enqueueing event for ${event.channel}: ${event.text.substring(0, 50)}`);
+		queue.enqueue(() => this.handler.handleEvent(event, this, true));
+		return true;
+	}
+
+	// ==========================================================================
+	// Private
+	// ==========================================================================
+
+	private getQueue(channelId: string): ChannelQueue {
+		let queue = this.queues.get(channelId);
+		if (!queue) {
+			queue = new ChannelQueue();
+			this.queues.set(channelId, queue);
+		}
+		return queue;
+	}
+
+	private async pollLoop(): Promise<void> {
+		while (this.polling) {
+			try {
+				const updates = await this.apiCall<TelegramUpdate[]>("getUpdates", {
+					offset: this.updateOffset,
+					timeout: 25,
+					allowed_updates: ["message"],
+				});
+
+				for (const update of updates) {
+					this.updateOffset = update.update_id + 1;
+					if (update.message) {
+						await this.handleIncomingMessage(update.message);
+					}
+				}
+			} catch (err) {
+				log.logWarning("Telegram polling error", err instanceof Error ? err.message : String(err));
+				await this.sleep(2000);
+			}
+		}
+	}
+
+	private async drainPendingUpdates(): Promise<void> {
+		for (;;) {
+			const updates = await this.apiCall<TelegramUpdate[]>("getUpdates", {
+				offset: this.updateOffset,
+				timeout: 0,
+				allowed_updates: ["message"],
+			});
+
+			if (updates.length === 0) break;
+			this.updateOffset = updates[updates.length - 1].update_id + 1;
+		}
+	}
+
+	private async handleIncomingMessage(message: TelegramMessage): Promise<void> {
+		if (!message.from || message.from.is_bot) return;
+
+		this.upsertUser(message.from);
+		this.upsertChannel(message.chat, message.from);
+
+		const rawText = (message.text || message.caption || "").trim();
+		const files = await this.resolveFiles(message);
+		if (!rawText && files.length === 0) return;
+
+		const isDM = message.chat.type === "private";
+		const isMention = this.isMentioned(message, rawText);
+		const shouldTrigger = isDM || isMention;
+		const normalizedText = this.normalizeText(rawText);
+
+		const slackEvent: SlackEvent = {
+			type: isDM ? "dm" : "mention",
+			channel: String(message.chat.id),
+			ts: `${message.date}.${String(message.message_id).padStart(6, "0")}`,
+			user: String(message.from.id),
+			text: normalizedText,
+			files,
+		};
+
+		// Log all human messages (including channel chatter)
+		slackEvent.attachments = this.logUserMessage(slackEvent);
+
+		if (!shouldTrigger) return;
+
+		if (this.isStopCommand(rawText) || this.isStopCommand(normalizedText)) {
+			if (this.handler.isRunning(slackEvent.channel)) {
+				void this.handler.handleStop(slackEvent.channel, this);
+			} else {
+				void this.postMessage(slackEvent.channel, "_Nothing running_");
+			}
+			return;
+		}
+
+		if (this.handler.isRunning(slackEvent.channel)) {
+			void this.postMessage(slackEvent.channel, "_Already working. Say `stop` to cancel._");
+			return;
+		}
+
+		this.getQueue(slackEvent.channel).enqueue(() => this.handler.handleEvent(slackEvent, this));
+	}
+
+	/**
+	 * Log a user message to log.jsonl (SYNC)
+	 * Downloads attachments in background via store
+	 */
+	private logUserMessage(event: SlackEvent): Attachment[] {
+		const user = this.users.get(event.user);
+		const attachments = event.files ? this.store.processAttachments(event.channel, event.files, event.ts) : [];
+		this.logToFile(event.channel, {
+			date: new Date(parseFloat(event.ts) * 1000).toISOString(),
+			ts: event.ts,
+			user: event.user,
+			userName: user?.userName,
+			displayName: user?.displayName,
+			text: event.text,
+			attachments,
+			isBot: false,
+		});
+		return attachments;
+	}
+
+	private upsertUser(user: TelegramUser): void {
+		const id = String(user.id);
+		const userName = user.username || `user${user.id}`;
+		const displayName = `${user.first_name || ""} ${user.last_name || ""}`.trim() || userName;
+		this.users.set(id, { id, userName, displayName });
+	}
+
+	private upsertChannel(chat: TelegramChat, from: TelegramUser): void {
+		const id = String(chat.id);
+		let name: string;
+		if (chat.type === "private") {
+			name = `DM:${from.username || from.first_name || id}`;
+		} else {
+			name = chat.title || chat.username || id;
+		}
+		this.channels.set(id, { id, name });
+	}
+
+	private isMentioned(message: TelegramMessage, text: string): boolean {
+		if (message.reply_to_message?.from?.id && String(message.reply_to_message.from.id) === this.botUserId) {
+			return true;
+		}
+
+		const botUserName = this.botUserName?.toLowerCase();
+		if (botUserName && text.toLowerCase().includes(`@${botUserName}`)) {
+			return true;
+		}
+
+		const entities = [...(message.entities || []), ...(message.caption_entities || [])];
+		for (const entity of entities) {
+			if (entity.type === "text_mention" && entity.user && String(entity.user.id) === this.botUserId) {
+				return true;
+			}
+			if (entity.type === "mention" && botUserName) {
+				const value = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
+				if (value === `@${botUserName}`) return true;
+			}
+			if (entity.type === "bot_command" && botUserName) {
+				const value = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
+				if (value.endsWith(`@${botUserName}`)) return true;
+			}
+		}
+
+		return false;
+	}
+
+	private normalizeText(text: string): string {
+		let normalized = text;
+		if (this.botUserName) {
+			const escaped = this.escapeRegExp(this.botUserName);
+			normalized = normalized.replace(new RegExp(`@${escaped}`, "gi"), "");
+			normalized = normalized.replace(new RegExp(`^/\\w+@${escaped}\\s*`, "i"), "");
+		}
+		return normalized.trim();
+	}
+
+	private isStopCommand(text: string): boolean {
+		const normalized = text.trim().toLowerCase();
+		if (normalized === "stop" || normalized === "/stop") return true;
+		if (this.botUserName && normalized === `/stop@${this.botUserName.toLowerCase()}`) return true;
+		return false;
+	}
+
+	private async resolveFiles(
+		message: TelegramMessage,
+	): Promise<Array<{ name?: string; url_private_download?: string; url_private?: string }>> {
+		const candidates: Array<{ fileId: string; name: string }> = [];
+
+		if (message.document?.file_id) {
+			candidates.push({
+				fileId: message.document.file_id,
+				name: message.document.file_name || `document_${message.message_id}`,
+			});
+		}
+
+		if (message.photo && message.photo.length > 0) {
+			const largest = message.photo
+				.slice()
+				.sort((a, b) => (b.file_size || 0) - (a.file_size || 0))[0];
+			if (largest?.file_id) {
+				candidates.push({ fileId: largest.file_id, name: `photo_${message.message_id}.jpg` });
+			}
+		}
+
+		if (message.video?.file_id) {
+			candidates.push({
+				fileId: message.video.file_id,
+				name: message.video.file_name || `video_${message.message_id}.mp4`,
+			});
+		}
+
+		if (message.audio?.file_id) {
+			candidates.push({
+				fileId: message.audio.file_id,
+				name: message.audio.file_name || `audio_${message.message_id}.mp3`,
+			});
+		}
+
+		if (message.voice?.file_id) {
+			candidates.push({
+				fileId: message.voice.file_id,
+				name: message.voice.file_name || `voice_${message.message_id}.ogg`,
+			});
+		}
+
+		if (message.animation?.file_id) {
+			candidates.push({
+				fileId: message.animation.file_id,
+				name: message.animation.file_name || `animation_${message.message_id}.gif`,
+			});
+		}
+
+		const resolved: Array<{ name?: string; url_private_download?: string; url_private?: string }> = [];
+		for (const candidate of candidates) {
+			try {
+				const file = await this.apiCall<TelegramFile>("getFile", { file_id: candidate.fileId });
+				if (!file.file_path) continue;
+				resolved.push({
+					name: candidate.name,
+					url_private_download: `${this.fileApiBase}/${file.file_path}`,
+				});
+			} catch (err) {
+				log.logWarning(
+					`Failed to resolve Telegram file ${candidate.fileId}`,
+					err instanceof Error ? err.message : String(err),
+				);
+			}
+		}
+		return resolved;
+	}
+
+	private toChatId(channel: string): string | number {
+		const n = Number(channel);
+		if (!Number.isNaN(n) && Number.isFinite(n)) {
+			return n;
+		}
+		return channel;
+	}
+
+	private async apiCall<T>(method: string, payload?: Record<string, unknown>): Promise<T> {
+		const response = await fetch(`${this.apiBase}/${method}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(payload || {}),
+		});
+
+		if (!response.ok) {
+			throw new Error(`Telegram API ${method} failed: HTTP ${response.status}`);
+		}
+
+		const body = (await response.json()) as TelegramApiResponse<T>;
+		if (!body.ok || body.result === undefined) {
+			throw new Error(`Telegram API ${method} failed: ${body.description || "unknown error"}`);
+		}
+
+		return body.result;
+	}
+
+	private async apiCallForm<T>(method: string, form: FormData): Promise<T> {
+		const response = await fetch(`${this.apiBase}/${method}`, {
+			method: "POST",
+			body: form,
+		});
+
+		if (!response.ok) {
+			throw new Error(`Telegram API ${method} failed: HTTP ${response.status}`);
+		}
+
+		const body = (await response.json()) as TelegramApiResponse<T>;
+		if (!body.ok || body.result === undefined) {
+			throw new Error(`Telegram API ${method} failed: ${body.description || "unknown error"}`);
+		}
+
+		return body.result;
+	}
+
+	private async sleep(ms: number): Promise<void> {
+		await new Promise((resolve) => setTimeout(resolve, ms));
+	}
+
+	private escapeRegExp(text: string): string {
+		return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
+}
