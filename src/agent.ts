@@ -54,13 +54,11 @@ export interface AgentRunner {
 	clearReasoningLevel(): { ok: boolean; message: string };
 }
 
-async function getAnthropicApiKey(authStorage: AuthStorage): Promise<string> {
-	const key = await authStorage.getApiKey("anthropic");
+async function getProviderApiKey(authStorage: AuthStorage, provider: string): Promise<string> {
+	const key = await authStorage.getApiKey(provider);
 	if (!key) {
 		throw new Error(
-			"No API key found for anthropic.\n\n" +
-				"Set an API key environment variable, or use /login with Anthropic and link to auth.json from " +
-				join(homedir(), ".pi", "mom", "auth.json"),
+			`No API key found for ${provider}. Configure ${join(homedir(), ".pi", "agent", "auth.json")} or set provider env vars.`,
 		);
 	}
 	return key;
@@ -502,8 +500,8 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 	const settingsManager = new MomSettingsManager(join(channelDir, ".."));
 
 	// Create AuthStorage and ModelRegistry
-	// Auth stored outside workspace so agent can't access it
-	const authStorage = AuthStorage.create(join(homedir(), ".pi", "mom", "auth.json"));
+	// Use pi's standard auth location (~/.pi/agent/auth.json)
+	const authStorage = AuthStorage.create();
 	const modelRegistry = new ModelRegistry(authStorage);
 
 	const initialModel = getInitialModelFromSettings(settingsManager, modelRegistry);
@@ -522,7 +520,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			tools,
 		},
 		convertToLlm,
-		getApiKey: async () => getAnthropicApiKey(authStorage),
+		getApiKey: async (provider) => getProviderApiKey(authStorage, provider),
 	});
 
 	// Load existing messages
