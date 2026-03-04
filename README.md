@@ -74,6 +74,7 @@ Options:
 - Files are stored under the provided workspace directory.
 - Each Telegram chat gets its own channel directory.
 - Use Docker sandbox mode unless you intentionally want host execution.
+- See `MIGRATION.md` for Slack→Telegram parity details.
 
 ## Development
 
