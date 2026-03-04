@@ -556,9 +556,11 @@ export class TelegramBot {
 				const value = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
 				if (value === `@${botUserName}`) return true;
 			}
-			if (entity.type === "bot_command" && botUserName) {
+			if (entity.type === "bot_command") {
 				const value = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
-				if (value.endsWith(`@${botUserName}`)) return true;
+				// /cmd in groups should trigger this bot; /cmd@other_bot should not.
+				if (!value.includes("@")) return true;
+				if (botUserName && value.endsWith(`@${botUserName}`)) return true;
 			}
 		}
 

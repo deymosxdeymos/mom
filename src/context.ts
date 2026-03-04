@@ -155,6 +155,7 @@ export interface MomRetrySettings {
 	enabled: boolean;
 	maxRetries: number;
 	baseDelayMs: number;
+	maxDelayMs: number;
 }
 
 export interface MomSettings {
@@ -175,6 +176,7 @@ const DEFAULT_RETRY: MomRetrySettings = {
 	enabled: true,
 	maxRetries: 3,
 	baseDelayMs: 2000,
+	maxDelayMs: 60000,
 };
 
 /**
@@ -268,6 +270,30 @@ export class MomSettingsManager {
 	setDefaultThinkingLevel(level: string): void {
 		this.settings.defaultThinkingLevel = level as MomSettings["defaultThinkingLevel"];
 		this.save();
+	}
+
+	getBranchSummarySettings(): { reserveTokens: number } {
+		return { reserveTokens: 16384 };
+	}
+
+	getShellCommandPrefix(): string | undefined {
+		return undefined;
+	}
+
+	getTheme(): string | undefined {
+		return undefined;
+	}
+
+	reload(): void {
+		this.settings = this.load();
+	}
+
+	getImageAutoResize(): boolean {
+		return true;
+	}
+
+	setImageAutoResize(_enabled: boolean): void {
+		// No-op for mom
 	}
 
 	// Compatibility methods for AgentSession
