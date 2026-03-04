@@ -13,6 +13,7 @@ import { ChannelStore } from "./store.js";
 // ============================================================================
 
 const MOM_TELEGRAM_BOT_TOKEN = process.env.MOM_TELEGRAM_BOT_TOKEN;
+const MOM_TELEGRAM_TRIGGER_MODE = process.env.MOM_TELEGRAM_TRIGGER_MODE;
 
 interface ParsedArgs {
 	workingDir?: string;
@@ -54,6 +55,13 @@ const { workingDir, sandbox } = { workingDir: parsedArgs.workingDir, sandbox: pa
 if (!MOM_TELEGRAM_BOT_TOKEN) {
 	console.error("Missing env: MOM_TELEGRAM_BOT_TOKEN");
 	process.exit(1);
+}
+
+const triggerMode = MOM_TELEGRAM_TRIGGER_MODE === "all" ? "all" : "mentions";
+if (MOM_TELEGRAM_TRIGGER_MODE && MOM_TELEGRAM_TRIGGER_MODE !== "all" && MOM_TELEGRAM_TRIGGER_MODE !== "mentions") {
+	log.logWarning(
+		`Invalid MOM_TELEGRAM_TRIGGER_MODE='${MOM_TELEGRAM_TRIGGER_MODE}', using 'mentions'`,
+	);
 }
 
 await validateSandbox(sandbox);
@@ -279,6 +287,7 @@ const bot = new SlackBotClass(handler, {
 	botToken: MOM_TELEGRAM_BOT_TOKEN,
 	workingDir,
 	store: sharedStore,
+	triggerMode,
 });
 
 // Start events watcher after bot is connected

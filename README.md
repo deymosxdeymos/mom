@@ -5,6 +5,7 @@ A Telegram bot powered by an LLM that can execute bash commands, read/write file
 ## Features
 
 - Telegram integration (DMs + group mentions/replies)
+- Configurable trigger mode for groups (`mentions` or `all`)
 - Full bash access via tool calls
 - Read/write/edit/attach tools
 - Docker sandbox mode (recommended)
@@ -64,6 +65,7 @@ Options:
 | Variable | Description |
 |----------|-------------|
 | `MOM_TELEGRAM_BOT_TOKEN` | Telegram bot token from BotFather |
+| `MOM_TELEGRAM_TRIGGER_MODE` | Optional: `mentions` (default) or `all` for group trigger behavior |
 | `ANTHROPIC_API_KEY` | Optional Anthropic API key |
 
 ## Notes

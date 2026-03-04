@@ -87,6 +87,22 @@ interface TelegramApiResponse<T> {
 	ok: boolean;
 	result?: T;
 	description?: string;
+	error_code?: number;
+	parameters?: {
+		retry_after?: number;
+	};
+}
+
+class TelegramApiError extends Error {
+	status?: number;
+	retryAfterMs?: number;
+
+	constructor(message: string, status?: number, retryAfterMs?: number) {
+		super(message);
+		this.name = "TelegramApiError";
+		this.status = status;
+		this.retryAfterMs = retryAfterMs;
+	}
 }
 
 interface TelegramUser {
@@ -184,6 +200,8 @@ class ChannelQueue {
 // Telegram-backed bot (keeps SlackBot name for compatibility with existing code)
 // ============================================================================
 
+type TriggerMode = "mentions" | "all";
+
 export class SlackBot {
 	private handler: MomHandler;
 	private workingDir: string;
@@ -200,10 +218,12 @@ export class SlackBot {
 
 	private updateOffset = 0;
 	private polling = false;
+	private triggerMode: TriggerMode;
+	private writeChain: Promise<void> = Promise.resolve();
 
 	constructor(
 		handler: MomHandler,
-		config: { botToken: string; workingDir: string; store: ChannelStore },
+		config: { botToken: string; workingDir: string; store: ChannelStore; triggerMode?: TriggerMode },
 	) {
 		this.handler = handler;
 		this.workingDir = config.workingDir;
@@ -211,6 +231,7 @@ export class SlackBot {
 		this.botToken = config.botToken;
 		this.apiBase = `https://api.telegram.org/bot${this.botToken}`;
 		this.fileApiBase = `https://api.telegram.org/file/bot${this.botToken}`;
+		this.triggerMode = config.triggerMode ?? "mentions";
 	}
 
 	// ==========================================================================
@@ -228,6 +249,7 @@ export class SlackBot {
 		void this.pollLoop();
 
 		log.logInfo(`Connected as @${this.botUserName || "bot"}`);
+		log.logInfo(`Trigger mode: ${this.triggerMode}`);
 		log.logConnected();
 	}
 
@@ -248,34 +270,42 @@ export class SlackBot {
 	}
 
 	async postMessage(channel: string, text: string): Promise<string> {
-		const result = await this.apiCall<TelegramMessage>("sendMessage", {
-			chat_id: this.toChatId(channel),
-			text,
-		});
+		const result = await this.enqueueWrite(() =>
+			this.apiCall<TelegramMessage>("sendMessage", {
+				chat_id: this.toChatId(channel),
+				text,
+			}),
+		);
 		return String(result.message_id);
 	}
 
 	async updateMessage(channel: string, ts: string, text: string): Promise<void> {
-		await this.apiCall("editMessageText", {
-			chat_id: this.toChatId(channel),
-			message_id: Number(ts),
-			text,
-		});
+		await this.enqueueWrite(() =>
+			this.apiCall("editMessageText", {
+				chat_id: this.toChatId(channel),
+				message_id: Number(ts),
+				text,
+			}),
+		);
 	}
 
 	async deleteMessage(channel: string, ts: string): Promise<void> {
-		await this.apiCall("deleteMessage", {
-			chat_id: this.toChatId(channel),
-			message_id: Number(ts),
-		});
+		await this.enqueueWrite(() =>
+			this.apiCall("deleteMessage", {
+				chat_id: this.toChatId(channel),
+				message_id: Number(ts),
+			}),
+		);
 	}
 
 	async postInThread(channel: string, threadTs: string, text: string): Promise<string> {
-		const result = await this.apiCall<TelegramMessage>("sendMessage", {
-			chat_id: this.toChatId(channel),
-			reply_to_message_id: Number(threadTs),
-			text,
-		});
+		const result = await this.enqueueWrite(() =>
+			this.apiCall<TelegramMessage>("sendMessage", {
+				chat_id: this.toChatId(channel),
+				reply_to_message_id: Number(threadTs),
+				text,
+			}),
+		);
 		return String(result.message_id);
 	}
 
@@ -290,7 +320,7 @@ export class SlackBot {
 			form.append("caption", title);
 		}
 
-		await this.apiCallForm("sendDocument", form);
+		await this.enqueueWrite(() => this.apiCallForm("sendDocument", form));
 	}
 
 	/**
@@ -349,6 +379,29 @@ export class SlackBot {
 		return queue;
 	}
 
+	private async enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+		const task = this.writeChain.then(() => this.executeWrite(fn));
+		this.writeChain = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		return task;
+	}
+
+	private async executeWrite<T>(fn: () => Promise<T>): Promise<T> {
+		for (;;) {
+			try {
+				return await fn();
+			} catch (err) {
+				if (err instanceof TelegramApiError && err.retryAfterMs && err.retryAfterMs > 0) {
+					await this.sleep(err.retryAfterMs);
+					continue;
+				}
+				throw err;
+			}
+		}
+	}
+
 	private async pollLoop(): Promise<void> {
 		while (this.polling) {
 			try {
@@ -366,7 +419,11 @@ export class SlackBot {
 				}
 			} catch (err) {
 				log.logWarning("Telegram polling error", err instanceof Error ? err.message : String(err));
-				await this.sleep(2000);
+				if (err instanceof TelegramApiError && err.retryAfterMs && err.retryAfterMs > 0) {
+					await this.sleep(err.retryAfterMs);
+				} else {
+					await this.sleep(2000);
+				}
 			}
 		}
 	}
@@ -396,7 +453,7 @@ export class SlackBot {
 
 		const isDM = message.chat.type === "private";
 		const isMention = this.isMentioned(message, rawText);
-		const shouldTrigger = isDM || isMention;
+		const shouldTrigger = isDM || this.triggerMode === "all" || isMention;
 		const normalizedText = this.normalizeText(rawText);
 
 		const slackEvent: SlackEvent = {
@@ -596,13 +653,29 @@ export class SlackBot {
 			body: JSON.stringify(payload || {}),
 		});
 
-		if (!response.ok) {
-			throw new Error(`Telegram API ${method} failed: HTTP ${response.status}`);
+		let body: TelegramApiResponse<T> | null = null;
+		try {
+			body = (await response.json()) as TelegramApiResponse<T>;
+		} catch {
+			body = null;
 		}
 
-		const body = (await response.json()) as TelegramApiResponse<T>;
-		if (!body.ok || body.result === undefined) {
-			throw new Error(`Telegram API ${method} failed: ${body.description || "unknown error"}`);
+		if (!response.ok) {
+			const retryAfterMs = (body?.parameters?.retry_after || 0) * 1000;
+			throw new TelegramApiError(
+				`Telegram API ${method} failed: HTTP ${response.status}${body?.description ? ` (${body.description})` : ""}`,
+				response.status,
+				retryAfterMs > 0 ? retryAfterMs : undefined,
+			);
+		}
+
+		if (!body || !body.ok || body.result === undefined) {
+			const retryAfterMs = (body?.parameters?.retry_after || 0) * 1000;
+			throw new TelegramApiError(
+				`Telegram API ${method} failed: ${body?.description || "unknown error"}`,
+				body?.error_code,
+				retryAfterMs > 0 ? retryAfterMs : undefined,
+			);
 		}
 
 		return body.result;
@@ -614,13 +687,29 @@ export class SlackBot {
 			body: form,
 		});
 
-		if (!response.ok) {
-			throw new Error(`Telegram API ${method} failed: HTTP ${response.status}`);
+		let body: TelegramApiResponse<T> | null = null;
+		try {
+			body = (await response.json()) as TelegramApiResponse<T>;
+		} catch {
+			body = null;
 		}
 
-		const body = (await response.json()) as TelegramApiResponse<T>;
-		if (!body.ok || body.result === undefined) {
-			throw new Error(`Telegram API ${method} failed: ${body.description || "unknown error"}`);
+		if (!response.ok) {
+			const retryAfterMs = (body?.parameters?.retry_after || 0) * 1000;
+			throw new TelegramApiError(
+				`Telegram API ${method} failed: HTTP ${response.status}${body?.description ? ` (${body.description})` : ""}`,
+				response.status,
+				retryAfterMs > 0 ? retryAfterMs : undefined,
+			);
+		}
+
+		if (!body || !body.ok || body.result === undefined) {
+			const retryAfterMs = (body?.parameters?.retry_after || 0) * 1000;
+			throw new TelegramApiError(
+				`Telegram API ${method} failed: ${body?.description || "unknown error"}`,
+				body?.error_code,
+				retryAfterMs > 0 ? retryAfterMs : undefined,
+			);
 		}
 
 		return body.result;
