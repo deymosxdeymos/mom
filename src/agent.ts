@@ -610,20 +610,6 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 				log.logToolSuccess(logCtx, agentEvent.toolName, durationMs, resultStr);
 			}
 
-			// Post args + result to thread
-			const label = pending?.args ? (pending.args as { label?: string }).label : undefined;
-			const argsFormatted = pending
-				? formatToolArgsForTelegram(agentEvent.toolName, pending.args as Record<string, unknown>)
-				: "(args not found)";
-			const duration = (durationMs / 1000).toFixed(1);
-			let threadMessage = `*${agentEvent.isError ? "✗" : "✓"} ${agentEvent.toolName}*`;
-			if (label) threadMessage += `: ${label}`;
-			threadMessage += ` (${duration}s)\n`;
-			if (argsFormatted) threadMessage += `\`\`\`\n${argsFormatted}\n\`\`\`\n`;
-			threadMessage += `*Result:*\n\`\`\`\n${resultStr}\n\`\`\``;
-
-			queue.enqueueMessage(threadMessage, "thread", "tool result thread", false);
-
 			if (agentEvent.isError) {
 				queue.enqueue(() => ctx.respond(`Error: ${truncate(resultStr, 200)}`, false), "tool error");
 			}
@@ -672,13 +658,11 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 				for (const thinking of thinkingParts) {
 					log.logThinking(logCtx, thinking);
 					queue.enqueueMessage(thinking, "main", "thinking main");
-					queue.enqueueMessage(thinking, "thread", "thinking thread", false);
 				}
 
 				if (text.trim()) {
 					log.logResponse(logCtx, text);
 					queue.enqueueMessage(text, "main", "response main");
-					queue.enqueueMessage(text, "thread", "response thread", false);
 				}
 			}
 		} else if (event.type === "auto_compaction_start") {
@@ -894,11 +878,15 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 					}
 				} else if (finalText.trim()) {
 					try {
-						const mainText =
-							finalText.length > TELEGRAM_MAX_LENGTH
-								? `${finalText.substring(0, TELEGRAM_MAX_LENGTH - 50)}\n\n(see thread for full response)`
-								: finalText;
-						await ctx.replaceMessage(mainText);
+						if (finalText.length > TELEGRAM_MAX_LENGTH) {
+							const chunks = splitForTelegram(finalText);
+							await ctx.replaceMessage(chunks[0]);
+							for (let i = 1; i < chunks.length; i++) {
+								await ctx.respondInThread(chunks[i]);
+							}
+						} else {
+							await ctx.replaceMessage(finalText);
+						}
 					} catch (err) {
 						const errMsg = err instanceof Error ? err.message : String(err);
 						log.logWarning("Failed to replace message with final text", errMsg);
@@ -906,9 +894,8 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 				}
 			}
 
-			// Log usage summary with context info
+			// Log usage summary with context info (console only, do not send extra Telegram reply)
 			if (runState.totalUsage.cost.total > 0) {
-				// Get last non-aborted assistant message for context calculation
 				const messages = session.messages;
 				const lastAssistantMessage = messages
 					.slice()
@@ -922,10 +909,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 						lastAssistantMessage.usage.cacheWrite
 					: 0;
 				const contextWindow = session.model?.contextWindow || 200000;
-
-				const summary = log.logUsageSummary(runState.logCtx!, runState.totalUsage, contextTokens, contextWindow);
-				runState.queue.enqueue(() => ctx.respondInThread(summary), "usage summary");
-				await queueChain;
+				log.logUsageSummary(runState.logCtx!, runState.totalUsage, contextTokens, contextWindow);
 			}
 
 			// Clear run state
