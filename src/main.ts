@@ -220,6 +220,102 @@ function createTelegramContext(event: TelegramEvent, bot: TelegramBot, state: Ch
 	};
 }
 
+async function postAndLog(bot: TelegramBot, channelId: string, text: string): Promise<void> {
+	const ts = await bot.postMessage(channelId, text);
+	bot.logBotResponse(channelId, text, ts);
+}
+
+function splitArgs(input: string): string[] {
+	return input.trim().split(/\s+/).filter(Boolean);
+}
+
+async function handleControlCommand(event: TelegramEvent, bot: TelegramBot, state: ChannelState): Promise<boolean> {
+	const text = event.text.trim();
+	if (!text.startsWith("/model") && !text.startsWith("/reasoning")) {
+		return false;
+	}
+
+	const [command, ...rest] = splitArgs(text);
+
+	if (command === "/model") {
+		if (rest.length === 0 || rest[0] === "show") {
+			const status = state.runner.getModelStatus();
+			await postAndLog(
+				bot,
+				event.channel,
+				[
+					`model: ${status.provider}/${status.modelId}`,
+					`reasoning: ${status.thinkingLevel}${status.reasoning ? "" : " (model does not support reasoning)"}`,
+					`available reasoning levels: ${status.availableThinkingLevels.join(", ")}`,
+				].join("\n"),
+			);
+			return true;
+		}
+
+		if (rest[0] === "set") {
+			if (rest.length < 2) {
+				await postAndLog(bot, event.channel, "usage: /model set <provider/model>");
+				return true;
+			}
+			const pattern = rest.slice(1).join(" ");
+			const result = await state.runner.setModelByPattern(pattern);
+			await postAndLog(bot, event.channel, result.ok ? `✓ ${result.message}` : `✗ ${result.message}`);
+			return true;
+		}
+
+		if (rest[0] === "clear") {
+			const result = await state.runner.clearModel();
+			await postAndLog(bot, event.channel, result.ok ? `✓ ${result.message}` : `✗ ${result.message}`);
+			return true;
+		}
+
+		await postAndLog(bot, event.channel, "usage: /model, /model set <provider/model>, /model clear");
+		return true;
+	}
+
+	if (command === "/reasoning") {
+		if (rest.length === 0 || rest[0] === "show") {
+			const status = state.runner.getModelStatus();
+			await postAndLog(
+				bot,
+				event.channel,
+				[
+					`model: ${status.provider}/${status.modelId}`,
+					`reasoning: ${status.thinkingLevel}`,
+					`available levels: ${status.availableThinkingLevels.join(", ")}`,
+				].join("\n"),
+			);
+			return true;
+		}
+
+		if (rest[0] === "set") {
+			if (rest.length < 2) {
+				await postAndLog(bot, event.channel, "usage: /reasoning set <off|minimal|low|medium|high>");
+				return true;
+			}
+			const level = rest[1];
+			const result = state.runner.setReasoningLevel(level);
+			await postAndLog(bot, event.channel, result.ok ? `✓ ${result.message}` : `✗ ${result.message}`);
+			return true;
+		}
+
+		if (rest[0] === "clear") {
+			const result = state.runner.clearReasoningLevel();
+			await postAndLog(bot, event.channel, result.ok ? `✓ ${result.message}` : `✗ ${result.message}`);
+			return true;
+		}
+
+		await postAndLog(
+			bot,
+			event.channel,
+			"usage: /reasoning, /reasoning set <off|minimal|low|medium|high>, /reasoning clear",
+		);
+		return true;
+	}
+
+	return false;
+}
+
 // ============================================================================
 // Handler
 // ============================================================================
@@ -244,6 +340,11 @@ const handler: MomHandler = {
 
 	async handleEvent(event: TelegramEvent, bot: TelegramBot, isEvent?: boolean): Promise<void> {
 		const state = getState(event.channel);
+
+		if (!isEvent) {
+			const wasHandled = await handleControlCommand(event, bot, state);
+			if (wasHandled) return;
+		}
 
 		// Start run
 		state.running = true;

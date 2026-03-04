@@ -6,6 +6,7 @@ A Telegram bot powered by an LLM that can execute bash commands, read/write file
 
 - Telegram integration (DMs + group mentions/replies)
 - Configurable trigger mode for groups (`mentions` or `all`)
+- Runtime model and reasoning commands (`/model`, `/reasoning`)
 - Full bash access via tool calls
 - Read/write/edit/attach tools
 - Docker sandbox mode (recommended)
@@ -49,6 +50,18 @@ mom --sandbox=docker:mom-sandbox ./data
 ```
 
 Then DM your bot in Telegram, or mention/reply to it in a group.
+
+Model/reasoning commands:
+
+```text
+/model
+/model set anthropic/claude-sonnet-4-5
+/model clear
+
+/reasoning
+/reasoning set off|minimal|low|medium|high
+/reasoning clear
+```
 
 ## CLI
 

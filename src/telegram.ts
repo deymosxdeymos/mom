@@ -569,8 +569,10 @@ export class TelegramBot {
 		let normalized = text;
 		if (this.botUserName) {
 			const escaped = this.escapeRegExp(this.botUserName);
+			// Preserve slash command while removing @bot suffix: /model@bot -> /model
+			normalized = normalized.replace(new RegExp(`^/(\\w+)@${escaped}(\\s|$)`, "i"), "/$1$2");
+			// Remove mention tokens in normal text
 			normalized = normalized.replace(new RegExp(`@${escaped}`, "gi"), "");
-			normalized = normalized.replace(new RegExp(`^/\\w+@${escaped}\\s*`, "i"), "");
 		}
 		return normalized.trim();
 	}

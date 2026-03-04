@@ -1,4 +1,4 @@
-import { Agent, type AgentEvent } from "@mariozechner/pi-agent-core";
+import { Agent, type AgentEvent, type ThinkingLevel } from "@mariozechner/pi-agent-core";
 import { getModel, type ImageContent } from "@mariozechner/pi-ai";
 import {
 	AgentSession,
@@ -23,8 +23,9 @@ import type { ChannelInfo, TelegramContext, UserInfo } from "./telegram.js";
 import type { ChannelStore } from "./store.js";
 import { createMomTools, setUploadFunction } from "./tools/index.js";
 
-// Hardcoded model for now - TODO: make configurable (issue #63)
-const model = getModel("anthropic", "claude-sonnet-4-5");
+const DEFAULT_PROVIDER = "anthropic";
+const DEFAULT_MODEL_ID = "claude-sonnet-4-5";
+const DEFAULT_THINKING_LEVEL: ThinkingLevel = "off";
 
 export interface PendingMessage {
 	userName: string;
@@ -40,6 +41,17 @@ export interface AgentRunner {
 		pendingMessages?: PendingMessage[],
 	): Promise<{ stopReason: string; errorMessage?: string }>;
 	abort(): void;
+	getModelStatus(): {
+		provider: string;
+		modelId: string;
+		reasoning: boolean;
+		thinkingLevel: string;
+		availableThinkingLevels: ThinkingLevel[];
+	};
+	setModelByPattern(pattern: string): Promise<{ ok: boolean; message: string }>;
+	clearModel(): Promise<{ ok: boolean; message: string }>;
+	setReasoningLevel(level: string): { ok: boolean; message: string };
+	clearReasoningLevel(): { ok: boolean; message: string };
 }
 
 async function getAnthropicApiKey(authStorage: AuthStorage): Promise<string> {
@@ -388,6 +400,69 @@ function formatToolArgsForTelegram(_toolName: string, args: Record<string, unkno
 	return lines.join("\n");
 }
 
+function resolveModelFromPattern(pattern: string, modelRegistry: ModelRegistry): {
+	provider?: string;
+	modelId?: string;
+	error?: string;
+} {
+	const trimmed = pattern.trim();
+	if (!trimmed) {
+		return { error: "Model pattern is empty. Use provider/model format." };
+	}
+
+	const allModels = modelRegistry.getAll();
+	if (allModels.length === 0) {
+		return { error: "No models available in registry." };
+	}
+
+	const slash = trimmed.indexOf("/");
+	if (slash !== -1) {
+		const provider = trimmed.slice(0, slash).trim();
+		const modelId = trimmed.slice(slash + 1).trim();
+		if (!provider || !modelId) {
+			return { error: "Use /model set provider/model" };
+		}
+		const match = allModels.find(
+			(m) => m.provider.toLowerCase() === provider.toLowerCase() && m.id.toLowerCase() === modelId.toLowerCase(),
+		);
+		if (!match) {
+			return { error: `Unknown model '${provider}/${modelId}'.` };
+		}
+		return { provider: match.provider, modelId: match.id };
+	}
+
+	const idMatches = allModels.filter((m) => m.id.toLowerCase() === trimmed.toLowerCase());
+	if (idMatches.length === 1) {
+		return { provider: idMatches[0].provider, modelId: idMatches[0].id };
+	}
+	if (idMatches.length > 1) {
+		const choices = idMatches.map((m) => `${m.provider}/${m.id}`).join(", ");
+		return { error: `Model id '${trimmed}' is ambiguous. Use one of: ${choices}` };
+	}
+
+	return { error: `Unknown model '${trimmed}'. Use provider/model format.` };
+}
+
+function getInitialModelFromSettings(settingsManager: MomSettingsManager, modelRegistry: ModelRegistry) {
+	const configuredProvider = settingsManager.getDefaultProvider();
+	const configuredModel = settingsManager.getDefaultModel();
+	if (configuredProvider && configuredModel) {
+		const configured = modelRegistry.find(configuredProvider, configuredModel);
+		if (configured) {
+			return configured;
+		}
+	}
+
+	const fallback = modelRegistry.find(DEFAULT_PROVIDER, DEFAULT_MODEL_ID);
+	if (fallback) return fallback;
+
+	return getModel(DEFAULT_PROVIDER, DEFAULT_MODEL_ID);
+}
+
+function getAvailableThinkingLevels(reasoning: boolean): ThinkingLevel[] {
+	return reasoning ? ["off", "minimal", "low", "medium", "high"] : ["off"];
+}
+
 // Cache runners per channel
 const channelRunners = new Map<string, AgentRunner>();
 
@@ -431,12 +506,19 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 	const authStorage = AuthStorage.create(join(homedir(), ".pi", "mom", "auth.json"));
 	const modelRegistry = new ModelRegistry(authStorage);
 
+	const initialModel = getInitialModelFromSettings(settingsManager, modelRegistry);
+	const configuredThinkingLevel = settingsManager.getDefaultThinkingLevel() as ThinkingLevel;
+	const allowedInitialThinking = getAvailableThinkingLevels(!!initialModel.reasoning);
+	const initialThinkingLevel = allowedInitialThinking.includes(configuredThinkingLevel)
+		? configuredThinkingLevel
+		: DEFAULT_THINKING_LEVEL;
+
 	// Create agent
 	const agent = new Agent({
 		initialState: {
 			systemPrompt,
-			model,
-			thinkingLevel: "off",
+			model: initialModel,
+			thinkingLevel: initialThinkingLevel,
 			tools,
 		},
 		convertToLlm,
@@ -841,7 +923,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 						lastAssistantMessage.usage.cacheRead +
 						lastAssistantMessage.usage.cacheWrite
 					: 0;
-				const contextWindow = model.contextWindow || 200000;
+				const contextWindow = session.model?.contextWindow || 200000;
 
 				const summary = log.logUsageSummary(runState.logCtx!, runState.totalUsage, contextTokens, contextWindow);
 				runState.queue.enqueue(() => ctx.respondInThread(summary), "usage summary");
@@ -858,6 +940,75 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 
 		abort(): void {
 			session.abort();
+		},
+
+		getModelStatus() {
+			const current = session.model;
+			const availableThinkingLevels = getAvailableThinkingLevels(!!current?.reasoning);
+			return {
+				provider: current?.provider || DEFAULT_PROVIDER,
+				modelId: current?.id || DEFAULT_MODEL_ID,
+				reasoning: !!current?.reasoning,
+				thinkingLevel: session.thinkingLevel,
+				availableThinkingLevels,
+			};
+		},
+
+		async setModelByPattern(pattern: string): Promise<{ ok: boolean; message: string }> {
+			const resolved = resolveModelFromPattern(pattern, modelRegistry);
+			if (resolved.error || !resolved.provider || !resolved.modelId) {
+				return { ok: false, message: resolved.error || "Invalid model pattern" };
+			}
+
+			const target = modelRegistry.find(resolved.provider, resolved.modelId);
+			if (!target) {
+				return { ok: false, message: `Unknown model '${resolved.provider}/${resolved.modelId}'` };
+			}
+
+			try {
+				await session.setModel(target);
+				return {
+					ok: true,
+					message: `Model set to ${target.provider}/${target.id}${target.reasoning ? "" : " (reasoning unavailable)"}`,
+				};
+			} catch (err) {
+				return {
+					ok: false,
+					message: err instanceof Error ? err.message : String(err),
+				};
+			}
+		},
+
+		async clearModel(): Promise<{ ok: boolean; message: string }> {
+			const fallback = modelRegistry.find(DEFAULT_PROVIDER, DEFAULT_MODEL_ID) || getModel(DEFAULT_PROVIDER, DEFAULT_MODEL_ID);
+			try {
+				await session.setModel(fallback);
+				session.setThinkingLevel(DEFAULT_THINKING_LEVEL);
+				return { ok: true, message: `Model reset to ${fallback.provider}/${fallback.id}` };
+			} catch (err) {
+				return {
+					ok: false,
+					message: err instanceof Error ? err.message : String(err),
+				};
+			}
+		},
+
+		setReasoningLevel(level: string): { ok: boolean; message: string } {
+			const normalized = level.trim().toLowerCase() as ThinkingLevel;
+			const available = getAvailableThinkingLevels(!!session.model?.reasoning);
+			if (!available.includes(normalized)) {
+				return {
+					ok: false,
+					message: `Unknown reasoning level '${level}'. Available: ${available.join(", ")}`,
+				};
+			}
+			session.setThinkingLevel(normalized);
+			return { ok: true, message: `Reasoning level set to ${normalized}` };
+		},
+
+		clearReasoningLevel(): { ok: boolean; message: string } {
+			session.setThinkingLevel("off");
+			return { ok: true, message: "Reasoning level reset to off" };
 		},
 	};
 }
