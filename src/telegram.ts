@@ -163,6 +163,19 @@ interface TelegramUpdate {
 	message?: TelegramMessage;
 }
 
+interface EditWaiter {
+	resolve: () => void;
+	reject: (error: unknown) => void;
+}
+
+interface PendingEdit {
+	channel: string;
+	ts: string;
+	text: string;
+	waiters: EditWaiter[];
+	timer?: ReturnType<typeof setTimeout>;
+}
+
 // ============================================================================
 // Per-channel queue for sequential processing
 // ============================================================================
@@ -221,6 +234,12 @@ export class TelegramBot {
 	private triggerMode: TriggerMode;
 	private replayPending: boolean;
 	private writeChain: Promise<void> = Promise.resolve();
+	private pendingEdits = new Map<string, PendingEdit>();
+	private processingEditKeys = new Set<string>();
+	private lastEditText = new Map<string, string>();
+	private lastEditAt = new Map<string, number>();
+	private readonly editCoalesceMs = 350;
+	private readonly editMinIntervalMs = 700;
 
 	constructor(
 		handler: MomHandler,
@@ -288,27 +307,22 @@ export class TelegramBot {
 				text,
 			}),
 		);
-		return String(result.message_id);
+		const ts = String(result.message_id);
+		const key = this.editKey(channel, ts);
+		this.lastEditText.set(key, text);
+		this.lastEditAt.set(key, Date.now());
+		return ts;
 	}
 
 	async updateMessage(channel: string, ts: string, text: string): Promise<void> {
-		try {
-			await this.enqueueWrite(() =>
-				this.apiCall("editMessageText", {
-					chat_id: this.toChatId(channel),
-					message_id: Number(ts),
-					text,
-				}),
-			);
-		} catch (err) {
-			if (err instanceof TelegramApiError && err.message.toLowerCase().includes("message is not modified")) {
-				return;
-			}
-			throw err;
-		}
+		return this.enqueueEdit(channel, ts, text);
 	}
 
 	async deleteMessage(channel: string, ts: string): Promise<void> {
+		const key = this.editKey(channel, ts);
+		this.resolveAndClearPendingEdit(key);
+		this.lastEditText.delete(key);
+		this.lastEditAt.delete(key);
 		await this.enqueueWrite(() =>
 			this.apiCall("deleteMessage", {
 				chat_id: this.toChatId(channel),
@@ -396,6 +410,121 @@ export class TelegramBot {
 			this.queues.set(channelId, queue);
 		}
 		return queue;
+	}
+
+	private editKey(channel: string, ts: string): string {
+		return `${channel}:${ts}`;
+	}
+
+	private resolveWaiters(waiters: EditWaiter[]): void {
+		for (const waiter of waiters) waiter.resolve();
+	}
+
+	private rejectWaiters(waiters: EditWaiter[], error: unknown): void {
+		for (const waiter of waiters) waiter.reject(error);
+	}
+
+	private resolveAndClearPendingEdit(key: string): void {
+		const pending = this.pendingEdits.get(key);
+		if (!pending) return;
+		if (pending.timer) clearTimeout(pending.timer);
+		this.pendingEdits.delete(key);
+		this.resolveWaiters(pending.waiters);
+	}
+
+	private enqueueEdit(channel: string, ts: string, text: string): Promise<void> {
+		const key = this.editKey(channel, ts);
+		const lastText = this.lastEditText.get(key);
+		if (lastText === text && !this.pendingEdits.has(key)) {
+			return Promise.resolve();
+		}
+
+		return new Promise<void>((resolve, reject) => {
+			const existing = this.pendingEdits.get(key);
+			if (existing) {
+				existing.text = text;
+				existing.waiters.push({ resolve, reject });
+			} else {
+				this.pendingEdits.set(key, {
+					channel,
+					ts,
+					text,
+					waiters: [{ resolve, reject }],
+				});
+			}
+			this.scheduleEditFlush(key);
+		});
+	}
+
+	private scheduleEditFlush(key: string): void {
+		if (this.processingEditKeys.has(key)) return;
+		const pending = this.pendingEdits.get(key);
+		if (!pending) return;
+
+		if (pending.timer) clearTimeout(pending.timer);
+
+		const now = Date.now();
+		const lastAt = this.lastEditAt.get(key) || 0;
+		const minIntervalRemaining = Math.max(0, this.editMinIntervalMs - (now - lastAt));
+		const delay = lastAt > 0 ? Math.max(this.editCoalesceMs, minIntervalRemaining) : this.editCoalesceMs;
+
+		pending.timer = setTimeout(() => {
+			pending.timer = undefined;
+			void this.flushEditKey(key);
+		}, delay);
+	}
+
+	private async flushEditKey(key: string): Promise<void> {
+		if (this.processingEditKeys.has(key)) return;
+		this.processingEditKeys.add(key);
+
+		try {
+			for (;;) {
+				const pending = this.pendingEdits.get(key);
+				if (!pending) break;
+
+				this.pendingEdits.delete(key);
+				if (pending.timer) clearTimeout(pending.timer);
+
+				const lastText = this.lastEditText.get(key);
+				if (lastText === pending.text) {
+					this.resolveWaiters(pending.waiters);
+					continue;
+				}
+
+				const lastAt = this.lastEditAt.get(key) || 0;
+				const minIntervalRemaining = this.editMinIntervalMs - (Date.now() - lastAt);
+				if (minIntervalRemaining > 0) {
+					await this.sleep(minIntervalRemaining);
+				}
+
+				try {
+					await this.enqueueWrite(() =>
+						this.apiCall("editMessageText", {
+							chat_id: this.toChatId(pending.channel),
+							message_id: Number(pending.ts),
+							text: pending.text,
+						}),
+					);
+					this.lastEditText.set(key, pending.text);
+					this.lastEditAt.set(key, Date.now());
+					this.resolveWaiters(pending.waiters);
+				} catch (err) {
+					if (err instanceof TelegramApiError && err.message.toLowerCase().includes("message is not modified")) {
+						this.lastEditText.set(key, pending.text);
+						this.lastEditAt.set(key, Date.now());
+						this.resolveWaiters(pending.waiters);
+						continue;
+					}
+					this.rejectWaiters(pending.waiters, err);
+				}
+			}
+		} finally {
+			this.processingEditKeys.delete(key);
+			if (this.pendingEdits.has(key)) {
+				this.scheduleEditFlush(key);
+			}
+		}
 	}
 
 	private async enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
