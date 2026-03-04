@@ -657,12 +657,15 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 
 				for (const thinking of thinkingParts) {
 					log.logThinking(logCtx, thinking);
-					queue.enqueueMessage(thinking, "main", "thinking main");
+					const trace = truncate(thinking.trim(), 2200);
+					if (trace) {
+						queue.enqueue(() => ctx.replaceMessage(`Thinking trace:\n${trace}`), "thinking trace");
+					}
 				}
 
 				if (text.trim()) {
 					log.logResponse(logCtx, text);
-					queue.enqueueMessage(text, "main", "response main");
+					// Final visible answer is posted at end of run; avoid interim duplicate-looking updates.
 				}
 			}
 		} else if (event.type === "auto_compaction_start") {
