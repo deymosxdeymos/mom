@@ -281,9 +281,8 @@ const bot = new SlackBotClass(handler, {
 	store: sharedStore,
 });
 
-// Start events watcher
+// Start events watcher after bot is connected
 const eventsWatcher = createEventsWatcher(workingDir, bot);
-eventsWatcher.start();
 
 // Handle shutdown
 process.on("SIGINT", () => {
@@ -298,4 +297,10 @@ process.on("SIGTERM", () => {
 	process.exit(0);
 });
 
-bot.start();
+try {
+	await bot.start();
+	eventsWatcher.start();
+} catch (err) {
+	log.logWarning("Failed to start bot", err instanceof Error ? err.message : String(err));
+	process.exit(1);
+}
