@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 
 import { join, resolve } from "path";
-import { type AgentRunner, getOrCreateRunner } from "./agent.js";
+import { type AgentRunner, getOrCreateRunner, type LiveUserMessage } from "./agent.js";
 import { createEventsWatcher } from "./events.js";
 import * as log from "./log.js";
 import { parseSandboxArg, type SandboxConfig, validateSandbox } from "./sandbox.js";
-import { type MomHandler, type TelegramBot, TelegramBot as TelegramBotClass, type TelegramEvent } from "./telegram.js";
+import {
+	type MomHandler,
+	type QueueDropMode,
+	type TelegramBot,
+	TelegramBot as TelegramBotClass,
+	type TelegramEvent,
+} from "./telegram.js";
 import { ChannelStore } from "./store.js";
 
 // ============================================================================
@@ -79,6 +85,7 @@ interface ChannelState {
 	store: ChannelStore;
 	stopRequested: boolean;
 	stopMessageTs?: string;
+	staleCutoffMs: number;
 }
 
 const channelStates = new Map<string, ChannelState>();
@@ -92,6 +99,7 @@ function getState(channelId: string): ChannelState {
 			runner: getOrCreateRunner(sandbox, channelId, channelDir),
 			store: new ChannelStore({ workingDir, botToken: MOM_TELEGRAM_BOT_TOKEN! }),
 			stopRequested: false,
+			staleCutoffMs: 0,
 		};
 		channelStates.set(channelId, state);
 	}
@@ -221,9 +229,26 @@ function splitArgs(input: string): string[] {
 	return input.trim().split(/\s+/).filter(Boolean);
 }
 
+function parseEventTsMs(ts: string): number {
+	const numeric = parseFloat(ts);
+	if (Number.isFinite(numeric)) {
+		if (ts.includes(".")) {
+			return Math.floor(numeric * 1000);
+		}
+		if (numeric > 1e12) return Math.floor(numeric);
+		return Math.floor(numeric * 1000);
+	}
+	return Date.now();
+}
+
 async function handleControlCommand(event: TelegramEvent, bot: TelegramBot, state: ChannelState): Promise<boolean> {
 	const text = event.text.trim();
-	if (!text.startsWith("/model") && !text.startsWith("/reasoning")) {
+	if (
+		!text.startsWith("/model") &&
+		!text.startsWith("/reasoning") &&
+		!text.startsWith("/busy") &&
+		!text.startsWith("/queue")
+	) {
 		return false;
 	}
 
@@ -305,6 +330,155 @@ async function handleControlCommand(event: TelegramEvent, bot: TelegramBot, stat
 		return true;
 	}
 
+	if (command === "/busy") {
+		const formatStatus = () => {
+			const status = state.runner.getBusyStatus();
+			return [
+				`busy input: ${status.busyInputMode}`,
+				`steering mode: ${status.steeringMode}`,
+				`follow-up mode: ${status.followUpMode}`,
+				`pending steering: ${status.pendingSteering}`,
+				`pending follow-up: ${status.pendingFollowUp}`,
+			].join("\n");
+		};
+
+		if (rest.length === 0 || rest[0] === "show") {
+			await postAndLog(bot, event.channel, formatStatus());
+			return true;
+		}
+
+		if (rest[0] === "set") {
+			const mode = rest[1]?.toLowerCase();
+			if (mode !== "steer" && mode !== "followup" && mode !== "follow-up") {
+				await postAndLog(bot, event.channel, "usage: /busy set <steer|followup>");
+				return true;
+			}
+			state.runner.setBusyInputMode(mode === "steer" ? "steer" : "followUp");
+			await postAndLog(bot, event.channel, `✓ ${formatStatus()}`);
+			return true;
+		}
+
+		if (rest[0] === "steering") {
+			const mode = rest[1];
+			if (mode !== "all" && mode !== "one-at-a-time") {
+				await postAndLog(bot, event.channel, "usage: /busy steering <all|one-at-a-time>");
+				return true;
+			}
+			state.runner.setSteeringMode(mode);
+			await postAndLog(bot, event.channel, `✓ ${formatStatus()}`);
+			return true;
+		}
+
+		if (rest[0] === "followup" || rest[0] === "follow-up") {
+			const mode = rest[1];
+			if (mode !== "all" && mode !== "one-at-a-time") {
+				await postAndLog(bot, event.channel, "usage: /busy followup <all|one-at-a-time>");
+				return true;
+			}
+			state.runner.setFollowUpMode(mode);
+			await postAndLog(bot, event.channel, `✓ ${formatStatus()}`);
+			return true;
+		}
+
+		await postAndLog(
+			bot,
+			event.channel,
+			"usage: /busy, /busy set <steer|followup>, /busy steering <all|one-at-a-time>, /busy followup <all|one-at-a-time>",
+		);
+		return true;
+	}
+
+	if (command === "/queue") {
+		const formatQueue = () => {
+			const status = bot.getQueueStatus(event.channel);
+			return [
+				`pending: ${status.pending}${status.hasSummary ? " (+summary)" : ""}`,
+				`cap: ${status.policy.cap}`,
+				`drop: ${status.policy.drop}`,
+				`debounceMs: ${status.policy.debounceMs}`,
+				`dedupeMs: ${status.policy.dedupeMs}`,
+			].join("\n");
+		};
+
+		if (rest.length === 0 || rest[0] === "show") {
+			await postAndLog(bot, event.channel, formatQueue());
+			return true;
+		}
+
+		if (rest[0] === "clear") {
+			const dropped = bot.clearQueue(event.channel);
+			await postAndLog(bot, event.channel, dropped > 0 ? `✓ Cleared ${dropped} queued item(s).` : "Queue already empty.");
+			return true;
+		}
+
+		if (rest[0] === "set") {
+			const key = rest[1]?.toLowerCase();
+			const value = rest[2];
+			if (!key || value === undefined) {
+				await postAndLog(
+					bot,
+					event.channel,
+					"usage: /queue set <cap|drop|debounce|dedupe> <value>",
+				);
+				return true;
+			}
+
+			if (key === "cap") {
+				const cap = Number(value);
+				if (!Number.isFinite(cap)) {
+					await postAndLog(bot, event.channel, "cap must be a number");
+					return true;
+				}
+				bot.setQueuePolicy(event.channel, { cap });
+				await postAndLog(bot, event.channel, `✓ ${formatQueue()}`);
+				return true;
+			}
+
+			if (key === "drop") {
+				const drop = value.toLowerCase() as QueueDropMode;
+				if (drop !== "new" && drop !== "old" && drop !== "summarize") {
+					await postAndLog(bot, event.channel, "drop must be one of: new, old, summarize");
+					return true;
+				}
+				bot.setQueuePolicy(event.channel, { drop });
+				await postAndLog(bot, event.channel, `✓ ${formatQueue()}`);
+				return true;
+			}
+
+			if (key === "debounce") {
+				const debounceMs = Number(value);
+				if (!Number.isFinite(debounceMs)) {
+					await postAndLog(bot, event.channel, "debounce must be a number (ms)");
+					return true;
+				}
+				bot.setQueuePolicy(event.channel, { debounceMs });
+				await postAndLog(bot, event.channel, `✓ ${formatQueue()}`);
+				return true;
+			}
+
+			if (key === "dedupe") {
+				const dedupeMs = Number(value);
+				if (!Number.isFinite(dedupeMs)) {
+					await postAndLog(bot, event.channel, "dedupe must be a number (ms)");
+					return true;
+				}
+				bot.setQueuePolicy(event.channel, { dedupeMs });
+				await postAndLog(bot, event.channel, `✓ ${formatQueue()}`);
+				return true;
+			}
+
+			await postAndLog(bot, event.channel, "usage: /queue set <cap|drop|debounce|dedupe> <value>");
+			return true;
+		}
+
+		await postAndLog(
+			bot,
+			event.channel,
+			"usage: /queue, /queue set <cap|drop|debounce|dedupe> <value>, /queue clear",
+		);
+		return true;
+	}
+
 	return false;
 }
 
@@ -318,20 +492,59 @@ const handler: MomHandler = {
 		return state?.running ?? false;
 	},
 
-	async handleStop(channelId: string, bot: TelegramBot): Promise<void> {
+	async handleWhileRunning(
+		event: TelegramEvent,
+		bot: TelegramBot,
+	): Promise<{ accepted: boolean; delivery?: "steer" | "followUp" }> {
+		const state = channelStates.get(event.channel);
+		if (!state?.running) return { accepted: false };
+
+		const user = bot.getUser(event.user);
+		const message: LiveUserMessage = {
+			userName: user?.userName,
+			text: event.text,
+			ts: event.ts,
+			attachments: (event.attachments || []).map((attachment) => ({ local: attachment.local })),
+		};
+
+		return state.runner.enqueueWhileRunning(message);
+	},
+
+	async handleStop(channelId: string, bot: TelegramBot, command: "stop" | "cancel", stopTs: string): Promise<void> {
 		const state = channelStates.get(channelId);
 		if (state?.running) {
+			const cutoffMs = parseEventTsMs(stopTs);
 			state.stopRequested = true;
-			state.runner.abort();
-			const ts = await bot.postMessage(channelId, "Stopping...");
+			state.staleCutoffMs = Math.max(state.staleCutoffMs, cutoffMs);
+			const droppedQueue = bot.clearQueue(channelId);
+			const droppedPending = state.runner.clearPendingMessages();
+			const droppedTotal = droppedQueue + droppedPending.steering + droppedPending.followUp;
+			state.runner.abort({ reason: command, cutoffMs });
+			const ts = await bot.postMessage(
+				channelId,
+				droppedTotal > 0
+					? `Stopping... cleared ${droppedTotal} queued item(s).`
+					: "Stopping...",
+			);
 			state.stopMessageTs = ts; // Save for updating later
 		} else {
-			await bot.postMessage(channelId, "Nothing running");
+			const droppedQueue = bot.clearQueue(channelId);
+			if (droppedQueue > 0) {
+				await bot.postMessage(channelId, `Cleared ${droppedQueue} queued item(s).`);
+			} else {
+				await bot.postMessage(channelId, "Nothing running");
+			}
 		}
 	},
 
 	async handleEvent(event: TelegramEvent, bot: TelegramBot, isEvent?: boolean): Promise<void> {
 		const state = getState(event.channel);
+		const eventTsMs = parseEventTsMs(event.ts);
+
+		if (eventTsMs <= state.staleCutoffMs) {
+			log.logInfo(`[${event.channel}] Skipping stale queued event after stop/cancel: ${event.text.substring(0, 50)}`);
+			return;
+		}
 
 		if (!isEvent) {
 			const wasHandled = await handleControlCommand(event, bot, state);

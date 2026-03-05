@@ -20,8 +20,8 @@ else
     echo "Creating container: $CONTAINER_NAME"
     docker run -d \
         --name "$CONTAINER_NAME" \
-        -v "$DATA_DIR:/workspace" \
-        alpine:latest \
+        -v "$DATA_DIR:/workspace:Z" \
+        debian:bookworm-slim \
         tail -f /dev/null
 fi
 

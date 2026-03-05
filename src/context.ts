@@ -164,6 +164,9 @@ export interface MomSettings {
 	defaultThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high";
 	compaction?: Partial<MomCompactionSettings>;
 	retry?: Partial<MomRetrySettings>;
+	busyInputMode?: "steer" | "followUp";
+	steeringMode?: "all" | "one-at-a-time";
+	followUpMode?: "all" | "one-at-a-time";
 }
 
 const DEFAULT_COMPACTION: MomCompactionSettings = {
@@ -178,6 +181,10 @@ const DEFAULT_RETRY: MomRetrySettings = {
 	baseDelayMs: 2000,
 	maxDelayMs: 60000,
 };
+
+const DEFAULT_BUSY_INPUT_MODE: "steer" | "followUp" = "steer";
+const DEFAULT_STEERING_MODE: "all" | "one-at-a-time" = "one-at-a-time";
+const DEFAULT_FOLLOW_UP_MODE: "all" | "one-at-a-time" = "one-at-a-time";
 
 /**
  * Settings manager for mom.
@@ -296,21 +303,32 @@ export class MomSettingsManager {
 		// No-op for mom
 	}
 
-	// Compatibility methods for AgentSession
-	getSteeringMode(): "all" | "one-at-a-time" {
-		return "one-at-a-time"; // Mom processes one message at a time
+	getBusyInputMode(): "steer" | "followUp" {
+		return this.settings.busyInputMode || DEFAULT_BUSY_INPUT_MODE;
 	}
 
-	setSteeringMode(_mode: "all" | "one-at-a-time"): void {
-		// No-op for mom
+	setBusyInputMode(mode: "steer" | "followUp"): void {
+		this.settings.busyInputMode = mode;
+		this.save();
+	}
+
+	// Compatibility methods for AgentSession
+	getSteeringMode(): "all" | "one-at-a-time" {
+		return this.settings.steeringMode || DEFAULT_STEERING_MODE;
+	}
+
+	setSteeringMode(mode: "all" | "one-at-a-time"): void {
+		this.settings.steeringMode = mode;
+		this.save();
 	}
 
 	getFollowUpMode(): "all" | "one-at-a-time" {
-		return "one-at-a-time"; // Mom processes one message at a time
+		return this.settings.followUpMode || DEFAULT_FOLLOW_UP_MODE;
 	}
 
-	setFollowUpMode(_mode: "all" | "one-at-a-time"): void {
-		// No-op for mom
+	setFollowUpMode(mode: "all" | "one-at-a-time"): void {
+		this.settings.followUpMode = mode;
+		this.save();
 	}
 
 	getHookPaths(): string[] {

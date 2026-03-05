@@ -65,14 +65,14 @@ Or manually:
 ```bash
 docker run -d --name mom-sandbox \
   -v /path/to/mom-data:/workspace \
-  alpine:latest tail -f /dev/null
+  debian:bookworm-slim tail -f /dev/null
 ```
 
 ## Mom Manages Her Own Computer
 
 The container is treated as mom's personal computer. She can:
 
-- Install tools: `apk add github-cli git curl`
+- Install tools: `apt-get update && apt-get install -y gh git curl`
 - Configure credentials: `gh auth login`
 - Create files and directories
 - Persist state across restarts
@@ -84,7 +84,7 @@ When mom needs a tool, she installs it. When she needs credentials, she asks you
 ```
 User: "@mom check the spine-runtimes repo"
 Mom:  "I need gh CLI. Installing..."
-      (runs: apk add github-cli)
+      (runs: apt-get update && apt-get install -y gh)
 Mom:  "I need a GitHub token. Please provide one."
 User: "ghp_xxxx..."
 Mom:  (runs: echo "ghp_xxxx" | gh auth login --with-token)
@@ -149,5 +149,5 @@ mom --sandbox=host ./data
 ### Missing tools
 Ask mom to install them, or manually:
 ```bash
-docker exec mom-sandbox apk add <package>
+docker exec mom-sandbox apt-get update && docker exec mom-sandbox apt-get install -y <package>
 ```

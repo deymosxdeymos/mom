@@ -63,11 +63,37 @@ export interface TelegramContext {
 	deleteMessage: () => Promise<void>;
 }
 
+export type CancelCommand = "stop" | "cancel";
+export type BusyDeliveryMode = "steer" | "followUp";
+export type QueueDropMode = "new" | "old" | "summarize";
+
+export interface QueuePolicy {
+	cap: number;
+	drop: QueueDropMode;
+	debounceMs: number;
+	dedupeMs: number;
+}
+
+export interface QueueStatus {
+	pending: number;
+	policy: QueuePolicy;
+	hasSummary: boolean;
+}
+
 export interface MomHandler {
 	/**
 	 * Check if channel is currently running (SYNC)
 	 */
 	isRunning(channelId: string): boolean;
+
+	/**
+	 * Handle a user message while a run is active.
+	 * Return whether message was accepted by the active run, plus delivery mode if accepted.
+	 */
+	handleWhileRunning(
+		event: TelegramEvent,
+		bot: TelegramBot,
+	): Promise<{ accepted: boolean; delivery?: BusyDeliveryMode }>;
 
 	/**
 	 * Handle an event that triggers mom (ASYNC)
@@ -80,7 +106,7 @@ export interface MomHandler {
 	 * Handle stop command (ASYNC)
 	 * Called when user says "stop" while mom is running
 	 */
-	handleStop(channelId: string, bot: TelegramBot): Promise<void>;
+	handleStop(channelId: string, bot: TelegramBot, command: CancelCommand, stopTs: string): Promise<void>;
 }
 
 interface TelegramApiResponse<T> {
@@ -176,6 +202,52 @@ interface PendingEdit {
 	timer?: ReturnType<typeof setTimeout>;
 }
 
+const TELEGRAM_PARSE_ERROR_RE = /can't parse entities|parse entities|find end of the entity/i;
+const TELEGRAM_UNSUPPORTED_METHOD_RE = /method .* not found|unknown method|not available/i;
+
+function escapeHtml(text: string): string {
+	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function escapeHtmlAttr(text: string): string {
+	return escapeHtml(text).replace(/"/g, "&quot;");
+}
+
+function renderTelegramHtml(text: string): string {
+	const blocks: string[] = [];
+	let rendered = text.replace(/```(?:[^\n]*)\n?([\s\S]*?)```/g, (_match, code: string) => {
+		const token = `\u0000BLOCK${blocks.length}\u0000`;
+		blocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
+		return token;
+	});
+
+	const inlines: string[] = [];
+	rendered = rendered.replace(/`([^`\n]+)`/g, (_match, code: string) => {
+		const token = `\u0000INLINE${inlines.length}\u0000`;
+		inlines.push(`<code>${escapeHtml(code)}</code>`);
+		return token;
+	});
+
+	rendered = escapeHtml(rendered);
+	rendered = rendered.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_match, label: string, url: string) => {
+		return `<a href="${escapeHtmlAttr(url)}">${label}</a>`;
+	});
+	rendered = rendered.replace(/\|\|(.+?)\|\|/g, "<tg-spoiler>$1</tg-spoiler>");
+	rendered = rendered.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+	rendered = rendered.replace(/(^|[\s(>])\*(\S(?:[\s\S]*?\S)?)\*(?=$|[\s).,!?:;<])/g, "$1<b>$2</b>");
+	rendered = rendered.replace(/(^|[\s(>])_(\S(?:[\s\S]*?\S)?)_(?=$|[\s).,!?:;<])/g, "$1<i>$2</i>");
+	rendered = rendered.replace(/~~(.+?)~~/g, "<s>$1</s>");
+
+	rendered = rendered.replace(/\u0000INLINE(\d+)\u0000/g, (_match, index: string) => inlines[Number(index)] || "");
+	rendered = rendered.replace(/\u0000BLOCK(\d+)\u0000/g, (_match, index: string) => blocks[Number(index)] || "");
+
+	return rendered;
+}
+
+function isTelegramParseError(err: unknown): boolean {
+	return err instanceof TelegramApiError && TELEGRAM_PARSE_ERROR_RE.test(err.message);
+}
+
 // ============================================================================
 // Per-channel queue for sequential processing
 // ============================================================================
@@ -193,6 +265,18 @@ class ChannelQueue {
 
 	size(): number {
 		return this.queue.length;
+	}
+
+	clear(): number {
+		const cleared = this.queue.length;
+		this.queue = [];
+		return cleared;
+	}
+
+	dropOldest(): boolean {
+		if (this.queue.length === 0) return false;
+		this.queue.shift();
+		return true;
 	}
 
 	private async processNext(): Promise<void> {
@@ -215,6 +299,24 @@ class ChannelQueue {
 
 type TriggerMode = "mentions" | "all";
 
+type QueueEnqueueOutcome = "enqueued" | "dropped" | "deduped" | "debounced" | "summarized" | "replaced_old";
+
+interface OverflowSummary {
+	count: number;
+	samples: string[];
+	lastTs: string;
+	type: TelegramEvent["type"];
+	user: string;
+	isEvent: boolean;
+}
+
+const DEFAULT_QUEUE_POLICY: QueuePolicy = {
+	cap: 5,
+	drop: "new",
+	debounceMs: 0,
+	dedupeMs: 0,
+};
+
 export class TelegramBot {
 	private handler: MomHandler;
 	private workingDir: string;
@@ -228,6 +330,9 @@ export class TelegramBot {
 	private users = new Map<string, TelegramChatUser>();
 	private channels = new Map<string, TelegramChannel>();
 	private queues = new Map<string, ChannelQueue>();
+	private queuePolicies = new Map<string, QueuePolicy>();
+	private lastQueuedState = new Map<string, { at: number; text: string }>();
+	private overflowSummaries = new Map<string, OverflowSummary>();
 
 	private updateOffset = 0;
 	private polling = false;
@@ -240,6 +345,9 @@ export class TelegramBot {
 	private lastEditAt = new Map<string, number>();
 	private readonly editCoalesceMs = 350;
 	private readonly editMinIntervalMs = 700;
+	private readonly editCoalesceMsPrivate = 120;
+	private readonly editMinIntervalMsPrivate = 220;
+	private supportsMessageDraft: boolean | null = null;
 
 	constructor(
 		handler: MomHandler,
@@ -300,13 +408,60 @@ export class TelegramBot {
 		return Array.from(this.channels.values());
 	}
 
+	getQueuePolicy(channelId: string): QueuePolicy {
+		return { ...(this.queuePolicies.get(channelId) || DEFAULT_QUEUE_POLICY) };
+	}
+
+	setQueuePolicy(channelId: string, patch: Partial<QueuePolicy>): QueuePolicy {
+		const current = this.getQueuePolicy(channelId);
+		const next: QueuePolicy = {
+			cap: Number.isFinite(patch.cap) ? Math.max(1, Math.min(50, Math.floor(patch.cap!))) : current.cap,
+			drop:
+				patch.drop === "new" || patch.drop === "old" || patch.drop === "summarize"
+					? patch.drop
+					: current.drop,
+			debounceMs: Number.isFinite(patch.debounceMs)
+				? Math.max(0, Math.min(60000, Math.floor(patch.debounceMs!)))
+				: current.debounceMs,
+			dedupeMs: Number.isFinite(patch.dedupeMs)
+				? Math.max(0, Math.min(60000, Math.floor(patch.dedupeMs!)))
+				: current.dedupeMs,
+		};
+		this.queuePolicies.set(channelId, next);
+		return { ...next };
+	}
+
+	getQueueStatus(channelId: string): QueueStatus {
+		return {
+			pending: this.getQueue(channelId).size(),
+			policy: this.getQueuePolicy(channelId),
+			hasSummary: this.overflowSummaries.has(channelId),
+		};
+	}
+
+	clearQueue(channelId: string): number {
+		this.overflowSummaries.delete(channelId);
+		const dropped = this.getQueue(channelId).clear();
+		return dropped;
+	}
+
 	async postMessage(channel: string, text: string): Promise<string> {
-		const result = await this.enqueueWrite(() =>
-			this.apiCall<TelegramMessage>("sendMessage", {
-				chat_id: this.toChatId(channel),
-				text,
-			}),
-		);
+		const htmlText = renderTelegramHtml(text);
+		const result = await this.enqueueWrite(async () => {
+			try {
+				return await this.apiCall<TelegramMessage>("sendMessage", {
+					chat_id: this.toChatId(channel),
+					text: htmlText,
+					parse_mode: "HTML",
+				});
+			} catch (err) {
+				if (!isTelegramParseError(err)) throw err;
+				return await this.apiCall<TelegramMessage>("sendMessage", {
+					chat_id: this.toChatId(channel),
+					text,
+				});
+			}
+		});
 		const ts = String(result.message_id);
 		const key = this.editKey(channel, ts);
 		this.lastEditText.set(key, text);
@@ -332,13 +487,24 @@ export class TelegramBot {
 	}
 
 	async postInThread(channel: string, threadTs: string, text: string): Promise<string> {
-		const result = await this.enqueueWrite(() =>
-			this.apiCall<TelegramMessage>("sendMessage", {
-				chat_id: this.toChatId(channel),
-				reply_to_message_id: Number(threadTs),
-				text,
-			}),
-		);
+		const htmlText = renderTelegramHtml(text);
+		const result = await this.enqueueWrite(async () => {
+			try {
+				return await this.apiCall<TelegramMessage>("sendMessage", {
+					chat_id: this.toChatId(channel),
+					reply_to_message_id: Number(threadTs),
+					text: htmlText,
+					parse_mode: "HTML",
+				});
+			} catch (err) {
+				if (!isTelegramParseError(err)) throw err;
+				return await this.apiCall<TelegramMessage>("sendMessage", {
+					chat_id: this.toChatId(channel),
+					reply_to_message_id: Number(threadTs),
+					text,
+				});
+			}
+		});
 		return String(result.message_id);
 	}
 
@@ -386,16 +552,15 @@ export class TelegramBot {
 
 	/**
 	 * Enqueue an event for processing. Always queues (no "already working" rejection).
-	 * Returns true if enqueued, false if queue is full (max 5).
+	 * Returns true if accepted, false if dropped.
 	 */
 	enqueueEvent(event: TelegramEvent): boolean {
-		const queue = this.getQueue(event.channel);
-		if (queue.size() >= 5) {
-			log.logWarning(`Event queue full for ${event.channel}, discarding: ${event.text.substring(0, 50)}`);
+		const outcome = this.enqueueByPolicy(event, true);
+		if (outcome === "dropped" || outcome === "deduped" || outcome === "debounced") {
+			log.logWarning(`Event queue discarded (${outcome}) for ${event.channel}: ${event.text.substring(0, 50)}`);
 			return false;
 		}
-		log.logInfo(`Enqueueing event for ${event.channel}: ${event.text.substring(0, 50)}`);
-		queue.enqueue(() => this.handler.handleEvent(event, this, true));
+		log.logInfo(`Enqueueing event for ${event.channel} (${outcome}): ${event.text.substring(0, 50)}`);
 		return true;
 	}
 
@@ -410,6 +575,104 @@ export class TelegramBot {
 			this.queues.set(channelId, queue);
 		}
 		return queue;
+	}
+
+	private enqueueByPolicy(event: TelegramEvent, isEvent: boolean): QueueEnqueueOutcome {
+		const queue = this.getQueue(event.channel);
+		const policy = this.getQueuePolicy(event.channel);
+		const now = Date.now();
+		const text = event.text.trim();
+		const last = this.lastQueuedState.get(event.channel);
+
+		if (policy.dedupeMs > 0 && last && now - last.at <= policy.dedupeMs && last.text === text) {
+			return "deduped";
+		}
+
+		if (policy.debounceMs > 0 && last && now - last.at <= policy.debounceMs) {
+			if (policy.drop === "summarize") {
+				return this.enqueueOrUpdateSummary(event, isEvent, queue, policy);
+			}
+			return "debounced";
+		}
+
+		if (queue.size() >= policy.cap) {
+			if (policy.drop === "new") {
+				return "dropped";
+			}
+			if (policy.drop === "old") {
+				queue.dropOldest();
+				queue.enqueue(() => this.handler.handleEvent(event, this, isEvent));
+				this.lastQueuedState.set(event.channel, { at: now, text });
+				return "replaced_old";
+			}
+			return this.enqueueOrUpdateSummary(event, isEvent, queue, policy);
+		}
+
+		queue.enqueue(() => this.handler.handleEvent(event, this, isEvent));
+		this.lastQueuedState.set(event.channel, { at: now, text });
+		return "enqueued";
+	}
+
+	private enqueueOrUpdateSummary(
+		event: TelegramEvent,
+		isEvent: boolean,
+		queue: ChannelQueue,
+		policy: QueuePolicy,
+	): QueueEnqueueOutcome {
+		const key = event.channel;
+		let summary = this.overflowSummaries.get(key);
+		if (!summary) {
+			summary = {
+				count: 0,
+				samples: [],
+				lastTs: event.ts,
+				type: event.type,
+				user: event.user,
+				isEvent,
+			};
+			this.overflowSummaries.set(key, summary);
+
+			if (queue.size() >= policy.cap) {
+				queue.dropOldest();
+			}
+
+			queue.enqueue(async () => {
+				const current = this.overflowSummaries.get(key);
+				if (!current) return;
+				this.overflowSummaries.delete(key);
+				const summaryEvent: TelegramEvent = {
+					type: current.type,
+					channel: key,
+					ts: current.lastTs,
+					user: current.user,
+					text: this.renderQueueSummaryMessage(current),
+				};
+				await this.handler.handleEvent(summaryEvent, this, current.isEvent);
+			});
+		}
+
+		summary.count += 1;
+		summary.lastTs = event.ts;
+		summary.user = event.user;
+		if (summary.samples.length < 5) {
+			summary.samples.push(event.text.trim());
+		}
+
+		this.lastQueuedState.set(event.channel, { at: Date.now(), text: event.text.trim() });
+		return "summarized";
+	}
+
+	private renderQueueSummaryMessage(summary: OverflowSummary): string {
+		const lines = summary.samples
+			.map((text, index) => `${index + 1}. ${text}`)
+			.join("\n");
+		return [
+			`[QUEUE SUMMARY] ${summary.count} queued messages were condensed because the queue was full.`,
+			lines ? `Samples:\n${lines}` : "",
+			"Respond to this condensed context and continue.",
+		]
+			.filter(Boolean)
+			.join("\n\n");
 	}
 
 	private editKey(channel: string, ts: string): string {
@@ -463,10 +726,13 @@ export class TelegramBot {
 
 		if (pending.timer) clearTimeout(pending.timer);
 
+		const isPrivate = this.isPrivateChannel(pending.channel);
+		const coalesceMs = isPrivate ? this.editCoalesceMsPrivate : this.editCoalesceMs;
+		const minIntervalMs = isPrivate ? this.editMinIntervalMsPrivate : this.editMinIntervalMs;
 		const now = Date.now();
 		const lastAt = this.lastEditAt.get(key) || 0;
-		const minIntervalRemaining = Math.max(0, this.editMinIntervalMs - (now - lastAt));
-		const delay = lastAt > 0 ? Math.max(this.editCoalesceMs, minIntervalRemaining) : this.editCoalesceMs;
+		const minIntervalRemaining = Math.max(0, minIntervalMs - (now - lastAt));
+		const delay = lastAt > 0 ? Math.max(coalesceMs, minIntervalRemaining) : coalesceMs;
 
 		pending.timer = setTimeout(() => {
 			pending.timer = undefined;
@@ -492,23 +758,39 @@ export class TelegramBot {
 					continue;
 				}
 
-				const lastAt = this.lastEditAt.get(key) || 0;
-				const minIntervalRemaining = this.editMinIntervalMs - (Date.now() - lastAt);
+					const lastAt = this.lastEditAt.get(key) || 0;
+					const isPrivate = this.isPrivateChannel(pending.channel);
+					const minIntervalMs = isPrivate ? this.editMinIntervalMsPrivate : this.editMinIntervalMs;
+					const minIntervalRemaining = minIntervalMs - (Date.now() - lastAt);
 				if (minIntervalRemaining > 0) {
 					await this.sleep(minIntervalRemaining);
 				}
 
-				try {
-					await this.enqueueWrite(() =>
-						this.apiCall("editMessageText", {
-							chat_id: this.toChatId(pending.channel),
-							message_id: Number(pending.ts),
-							text: pending.text,
-						}),
-					);
-					this.lastEditText.set(key, pending.text);
-					this.lastEditAt.set(key, Date.now());
-					this.resolveWaiters(pending.waiters);
+					try {
+						const usedDraft = await this.trySendMessageDraft(pending.channel, pending.ts, pending.text);
+						if (!usedDraft) {
+							const htmlText = renderTelegramHtml(pending.text);
+							await this.enqueueWrite(async () => {
+								try {
+									await this.apiCall("editMessageText", {
+										chat_id: this.toChatId(pending.channel),
+										message_id: Number(pending.ts),
+										text: htmlText,
+										parse_mode: "HTML",
+									});
+								} catch (err) {
+									if (!isTelegramParseError(err)) throw err;
+									await this.apiCall("editMessageText", {
+										chat_id: this.toChatId(pending.channel),
+										message_id: Number(pending.ts),
+										text: pending.text,
+									});
+								}
+							});
+						}
+						this.lastEditText.set(key, pending.text);
+						this.lastEditAt.set(key, Date.now());
+						this.resolveWaiters(pending.waiters);
 				} catch (err) {
 					if (err instanceof TelegramApiError && err.message.toLowerCase().includes("message is not modified")) {
 						this.lastEditText.set(key, pending.text);
@@ -524,6 +806,57 @@ export class TelegramBot {
 			if (this.pendingEdits.has(key)) {
 				this.scheduleEditFlush(key);
 			}
+		}
+	}
+
+	private isPrivateChannel(channel: string): boolean {
+		const channelInfo = this.channels.get(channel);
+		if (channelInfo?.name?.startsWith("DM:")) return true;
+		const n = Number(channel);
+		return Number.isFinite(n) && n > 0;
+	}
+
+	private isUnsupportedMethodError(err: unknown): boolean {
+		return err instanceof TelegramApiError && TELEGRAM_UNSUPPORTED_METHOD_RE.test(err.message.toLowerCase());
+	}
+
+	private async trySendMessageDraft(channel: string, ts: string, text: string): Promise<boolean> {
+		if (this.supportsMessageDraft === false) return false;
+		if (!this.isPrivateChannel(channel)) return false;
+
+		try {
+			const htmlText = renderTelegramHtml(text);
+			await this.enqueueWrite(async () => {
+				try {
+					await this.apiCall("sendMessageDraft", {
+						chat_id: this.toChatId(channel),
+						message_id: Number(ts),
+						text: htmlText,
+						parse_mode: "HTML",
+					});
+				} catch (err) {
+					if (!isTelegramParseError(err)) throw err;
+					await this.apiCall("sendMessageDraft", {
+						chat_id: this.toChatId(channel),
+						message_id: Number(ts),
+						text,
+					});
+				}
+			});
+			this.supportsMessageDraft = true;
+			return true;
+		} catch (err) {
+			if (this.isUnsupportedMethodError(err)) {
+				this.supportsMessageDraft = false;
+				log.logInfo("Telegram API sendMessageDraft unavailable; falling back to editMessageText");
+				return false;
+			}
+			if (err instanceof TelegramApiError) {
+				this.supportsMessageDraft = false;
+				log.logWarning("Telegram API sendMessageDraft failed; disabling draft mode", err.message);
+				return false;
+			}
+			throw err;
 		}
 	}
 
@@ -618,21 +951,73 @@ export class TelegramBot {
 
 		if (!shouldTrigger) return;
 
-		if (this.isStopCommand(rawText) || this.isStopCommand(normalizedText)) {
+		const cancelCommand = this.parseCancelCommand(rawText) || this.parseCancelCommand(normalizedText);
+		if (cancelCommand) {
 			if (this.handler.isRunning(telegramEvent.channel)) {
-				void this.handler.handleStop(telegramEvent.channel, this);
+				void this.handler.handleStop(telegramEvent.channel, this, cancelCommand, telegramEvent.ts);
 			} else {
 				void this.postMessage(telegramEvent.channel, "Nothing running");
 			}
 			return;
 		}
 
+		const isControlCommand = this.isControlCommand(normalizedText);
+
 		if (this.handler.isRunning(telegramEvent.channel)) {
-			void this.postMessage(telegramEvent.channel, "Already working. Say stop to cancel.");
+			if (isControlCommand) {
+				if (this.isQueueClearCommand(normalizedText)) {
+					const dropped = this.clearQueue(telegramEvent.channel);
+					void this.postMessage(
+						telegramEvent.channel,
+						dropped > 0 ? `✓ Cleared ${dropped} queued item(s).` : "Queue already empty.",
+					);
+					return;
+				}
+
+				const queueOutcome = this.enqueueByPolicy(telegramEvent, false);
+				if (queueOutcome === "dropped") {
+					void this.postMessage(telegramEvent.channel, "Queue full. Say stop to cancel or wait.");
+					return;
+				}
+				void this.postMessage(telegramEvent.channel, "Queued control command.");
+				return;
+			}
+
+			const runningResult = await this.handler.handleWhileRunning(telegramEvent, this);
+			if (runningResult.accepted) {
+				if (runningResult.delivery === "followUp") {
+					void this.postMessage(telegramEvent.channel, "Queued as follow-up for the current run.");
+				} else {
+					void this.postMessage(telegramEvent.channel, "Steering current run.");
+				}
+				return;
+			}
+
+			const queueOutcome = this.enqueueByPolicy(telegramEvent, false);
+			if (queueOutcome === "dropped") {
+				void this.postMessage(telegramEvent.channel, "Queue full. Say stop to cancel or wait.");
+				return;
+			}
+			if (queueOutcome === "deduped") {
+				void this.postMessage(telegramEvent.channel, "Already queued.");
+				return;
+			}
+			if (queueOutcome === "debounced") {
+				void this.postMessage(telegramEvent.channel, "Debounced. Try again in a moment.");
+				return;
+			}
+			if (queueOutcome === "summarized") {
+				void this.postMessage(telegramEvent.channel, "Queue busy. I condensed this into a queued summary.");
+				return;
+			}
+			void this.postMessage(telegramEvent.channel, "Queued. I’ll reply after the current run.");
 			return;
 		}
 
-		this.getQueue(telegramEvent.channel).enqueue(() => this.handler.handleEvent(telegramEvent, this));
+		const queueOutcome = this.enqueueByPolicy(telegramEvent, false);
+		if (queueOutcome === "dropped") {
+			void this.postMessage(telegramEvent.channel, "Queue full. Try again shortly.");
+		}
 	}
 
 	/**
@@ -715,11 +1100,31 @@ export class TelegramBot {
 		return normalized.trim();
 	}
 
-	private isStopCommand(text: string): boolean {
+	private parseCancelCommand(text: string): CancelCommand | null {
 		const normalized = text.trim().toLowerCase();
-		if (normalized === "stop" || normalized === "/stop") return true;
-		if (this.botUserName && normalized === `/stop@${this.botUserName.toLowerCase()}`) return true;
-		return false;
+		if (normalized === "stop" || normalized === "/stop") return "stop";
+		if (normalized === "cancel" || normalized === "/cancel") return "cancel";
+		if (this.botUserName) {
+			const bot = this.botUserName.toLowerCase();
+			if (normalized === `/stop@${bot}`) return "stop";
+			if (normalized === `/cancel@${bot}`) return "cancel";
+		}
+		return null;
+	}
+
+	private isControlCommand(text: string): boolean {
+		const normalized = text.trim().toLowerCase();
+		return (
+			normalized.startsWith("/model") ||
+			normalized.startsWith("/reasoning") ||
+			normalized.startsWith("/busy") ||
+			normalized.startsWith("/queue")
+		);
+	}
+
+	private isQueueClearCommand(text: string): boolean {
+		const parts = text.trim().toLowerCase().split(/\s+/);
+		return parts[0] === "/queue" && parts[1] === "clear";
 	}
 
 	private async resolveFiles(

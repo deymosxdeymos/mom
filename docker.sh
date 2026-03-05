@@ -10,7 +10,7 @@
 #   ./docker.sh shell               - Open a shell in the container
 
 CONTAINER_NAME="mom-sandbox"
-IMAGE="alpine:latest"
+IMAGE="debian:bookworm-slim"
 
 case "$1" in
   create)
@@ -32,7 +32,7 @@ case "$1" in
     
     docker run -d \
       --name "$CONTAINER_NAME" \
-      -v "${DATA_DIR}:/workspace" \
+      -v "${DATA_DIR}:/workspace:Z" \
       "$IMAGE" \
       tail -f /dev/null
     

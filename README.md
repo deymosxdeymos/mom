@@ -5,7 +5,12 @@ A Telegram bot powered by an LLM that can execute bash commands, read/write file
 ## Features
 
 - Telegram integration (DMs + group mentions/replies)
+- Realtime response streaming with incremental edits
+- Native DM draft streaming via Telegram `sendMessageDraft` (Bot API 9.3+, auto-fallback)
 - Configurable trigger mode for groups (`mentions` or `all`)
+- In-flight message steering while the bot is responding
+- Configurable in-flight delivery (`steer` or `followUp`)
+- Queue policy controls (`cap`, `drop`, `debounce`, `dedupe`)
 - Runtime model and reasoning commands (`/model`, `/reasoning`)
 - Full bash access via tool calls
 - Read/write/edit/attach tools
@@ -41,8 +46,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 # Create Docker sandbox (recommended)
 docker run -d \
   --name mom-sandbox \
-  -v $(pwd)/data:/workspace \
-  alpine:latest \
+  -v $(pwd)/data:/workspace:Z \
+  debian:bookworm-slim \
   tail -f /dev/null
 
 # Run mom
@@ -61,6 +66,18 @@ Model/reasoning commands:
 /reasoning
 /reasoning set off|minimal|low|medium|high
 /reasoning clear
+
+/busy
+/busy set steer|followup
+/busy steering all|one-at-a-time
+/busy followup all|one-at-a-time
+
+/queue
+/queue set cap <n>
+/queue set drop new|old|summarize
+/queue set debounce <ms>
+/queue set dedupe <ms>
+/queue clear
 ```
 
 ## CLI
@@ -86,6 +103,7 @@ Options:
 
 - Files are stored under the provided workspace directory.
 - Each Telegram chat gets its own channel directory.
+- In private chats, partial response streaming uses Telegram message drafts when available; other chats use coalesced message edits.
 - Use Docker sandbox mode unless you intentionally want host execution.
 - See `MIGRATION.md` for Slack→Telegram parity details.
 

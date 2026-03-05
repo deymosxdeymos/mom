@@ -69,11 +69,11 @@ function execSimple(cmd: string, args: string[]): Promise<string> {
 /**
  * Create an executor that runs commands either on host or in Docker container
  */
-export function createExecutor(config: SandboxConfig): Executor {
+export function createExecutor(config: SandboxConfig, defaultCwd?: string): Executor {
 	if (config.type === "host") {
-		return new HostExecutor();
+		return new HostExecutor(defaultCwd);
 	}
-	return new DockerExecutor(config.container);
+	return new DockerExecutor(config.container, defaultCwd);
 }
 
 export interface Executor {
@@ -93,6 +93,7 @@ export interface Executor {
 export interface ExecOptions {
 	timeout?: number;
 	signal?: AbortSignal;
+	cwd?: string;
 }
 
 export interface ExecResult {
@@ -102,12 +103,15 @@ export interface ExecResult {
 }
 
 class HostExecutor implements Executor {
+	constructor(private defaultCwd?: string) {}
+
 	async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
 		return new Promise((resolve, reject) => {
-			const shell = process.platform === "win32" ? "cmd" : "sh";
-			const shellArgs = process.platform === "win32" ? ["/c"] : ["-c"];
+			const shell = process.platform === "win32" ? "cmd" : "bash";
+			const shellArgs = process.platform === "win32" ? ["/c"] : ["-lc"];
 
 			const child = spawn(shell, [...shellArgs, command], {
+				cwd: options?.cwd || this.defaultCwd,
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
@@ -177,11 +181,16 @@ class HostExecutor implements Executor {
 }
 
 class DockerExecutor implements Executor {
-	constructor(private container: string) {}
+	constructor(
+		private container: string,
+		private defaultCwd?: string,
+	) {}
 
 	async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
 		// Wrap command for docker exec
-		const dockerCmd = `docker exec ${this.container} sh -c ${shellEscape(command)}`;
+		const cwd = options?.cwd || this.defaultCwd;
+		const workdir = cwd ? ` -w ${shellEscape(cwd)}` : "";
+		const dockerCmd = `docker exec${workdir} ${this.container} bash -lc ${shellEscape(command)}`;
 		const hostExecutor = new HostExecutor();
 		return hostExecutor.exec(dockerCmd, options);
 	}
@@ -216,6 +225,6 @@ function killProcessTree(pid: number): void {
 }
 
 function shellEscape(s: string): string {
-	// Escape for passing to sh -c
+	// Escape for passing to a shell -c/-lc invocation
 	return `'${s.replace(/'/g, "'\\''")}'`;
 }

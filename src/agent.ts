@@ -12,10 +12,11 @@ import {
 	SessionManager,
 	type Skill,
 } from "@mariozechner/pi-coding-agent";
-import { existsSync, readFileSync } from "fs";
-import { mkdir, writeFile } from "fs/promises";
-import { homedir } from "os";
-import { join } from "path";
+import { spawn } from "child_process";
+import { existsSync, mkdirSync, readFileSync } from "fs";
+import { mkdir, mkdtemp, rm, writeFile } from "fs/promises";
+import { homedir, tmpdir } from "os";
+import { basename, isAbsolute, join, resolve as resolvePath } from "path";
 import { MomSettingsManager, syncLogToSessionManager } from "./context.js";
 import * as log from "./log.js";
 import { createExecutor, type SandboxConfig } from "./sandbox.js";
@@ -26,6 +27,7 @@ import { createMomTools, setUploadFunction } from "./tools/index.js";
 const DEFAULT_PROVIDER = "anthropic";
 const DEFAULT_MODEL_ID = "claude-sonnet-4-5";
 const DEFAULT_THINKING_LEVEL: ThinkingLevel = "off";
+const LIVE_PROGRESS_UPDATES = false;
 
 export interface PendingMessage {
 	userName: string;
@@ -34,13 +36,34 @@ export interface PendingMessage {
 	timestamp: number;
 }
 
+export interface LiveUserMessage {
+	userName?: string;
+	text: string;
+	ts: string;
+	attachments: { local: string }[];
+}
+
+export interface BusyStatus {
+	busyInputMode: "steer" | "followUp";
+	steeringMode: "all" | "one-at-a-time";
+	followUpMode: "all" | "one-at-a-time";
+	pendingSteering: number;
+	pendingFollowUp: number;
+}
+
 export interface AgentRunner {
 	run(
 		ctx: TelegramContext,
 		store: ChannelStore,
 		pendingMessages?: PendingMessage[],
 	): Promise<{ stopReason: string; errorMessage?: string }>;
-	abort(): void;
+	enqueueWhileRunning(message: LiveUserMessage): { accepted: boolean; delivery?: "steer" | "followUp" };
+	clearPendingMessages(): { steering: number; followUp: number };
+	abort(meta?: { reason: "stop" | "cancel"; cutoffMs: number }): void;
+	getBusyStatus(): BusyStatus;
+	setBusyInputMode(mode: "steer" | "followUp"): BusyStatus;
+	setSteeringMode(mode: "all" | "one-at-a-time"): BusyStatus;
+	setFollowUpMode(mode: "all" | "one-at-a-time"): BusyStatus;
 	getModelStatus(): {
 		provider: string;
 		modelId: string;
@@ -74,6 +97,63 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
 
 function getImageMimeType(filename: string): string | undefined {
 	return IMAGE_MIME_TYPES[filename.toLowerCase().split(".").pop() || ""];
+}
+
+function formatTimestamp(timestampMs: number): string {
+	const date = Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date();
+	const pad = (n: number) => n.toString().padStart(2, "0");
+	const offset = -date.getTimezoneOffset();
+	const offsetSign = offset >= 0 ? "+" : "-";
+	const offsetHours = pad(Math.floor(Math.abs(offset) / 60));
+	const offsetMins = pad(Math.abs(offset) % 60);
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${offsetSign}${offsetHours}:${offsetMins}`;
+}
+
+function normalizeTimestampMs(rawTimestamp: string): number {
+	const numeric = parseFloat(rawTimestamp);
+	if (!Number.isFinite(numeric)) {
+		return Date.now();
+	}
+	if (numeric > 1e12) {
+		return Math.floor(numeric);
+	}
+	return Math.floor(numeric * 1000);
+}
+
+function buildUserPromptInput(
+	workspacePath: string,
+	message: LiveUserMessage,
+): { userMessage: string; imageAttachments: ImageContent[] } {
+	const timestampMs = normalizeTimestampMs(message.ts);
+	let userMessage = `[${formatTimestamp(timestampMs)}] [${message.userName || "unknown"}]: ${message.text}`;
+
+	const imageAttachments: ImageContent[] = [];
+	const nonImagePaths: string[] = [];
+
+	for (const attachment of message.attachments || []) {
+		const fullPath = `${workspacePath}/${attachment.local}`;
+		const mimeType = getImageMimeType(attachment.local);
+
+		if (mimeType && existsSync(fullPath)) {
+			try {
+				imageAttachments.push({
+					type: "image",
+					mimeType,
+					data: readFileSync(fullPath).toString("base64"),
+				});
+			} catch {
+				nonImagePaths.push(fullPath);
+			}
+		} else {
+			nonImagePaths.push(fullPath);
+		}
+	}
+
+	if (nonImagePaths.length > 0) {
+		userMessage += `\n\n<telegram_attachments>\n${nonImagePaths.join("\n")}\n</telegram_attachments>`;
+	}
+
+	return { userMessage, imageAttachments };
 }
 
 function getMemory(channelDir: string): string {
@@ -151,6 +231,7 @@ function loadMomSkills(channelDir: string, workspacePath: string): Skill[] {
 function buildSystemPrompt(
 	workspacePath: string,
 	channelId: string,
+	runCwd: string,
 	memory: string,
 	sandboxConfig: SandboxConfig,
 	channels: ChannelInfo[],
@@ -169,13 +250,13 @@ function buildSystemPrompt(
 		users.length > 0 ? users.map((u) => `${u.id}\t@${u.userName}\t${u.displayName}`).join("\n") : "(no users loaded)";
 
 	const envDescription = isDocker
-		? `You are running inside a Docker container (Alpine Linux).
-- Bash working directory: / (use cd or absolute paths)
-- Install tools with: apk add <package>
-- Your changes persist across sessions`
+		? `You are running inside a Docker container (Debian slim).
+	- Bash working directory: ${runCwd}
+	- Install tools with: apt-get update && apt-get install -y <package>
+	- Your changes persist across sessions`
 		: `You are running directly on the host machine.
-- Bash working directory: ${process.cwd()}
-- Be careful with system modifications`;
+	- Bash working directory: ${runCwd}
+	- Be careful with system modifications`;
 
 	return `You are mom, a Telegram bot assistant. Be concise. No emojis.
 
@@ -186,7 +267,7 @@ function buildSystemPrompt(
 
 ## Telegram Formatting
 Use plain text unless formatting is necessary.
-If you format text, use Telegram-compatible Markdown (\`*bold*\`, \`_italic_\`, \`\`\`code\`\`\`).
+If you format text, use simple Markdown (\`*bold*\`, \`_italic_\`, \`\`\`code\`\`\`). The transport converts it to Telegram HTML before sending.
 
 ## Telegram IDs
 Chats: ${channelMappings}
@@ -206,8 +287,14 @@ ${workspacePath}/
     ├── MEMORY.md                # Channel-specific memory
     ├── log.jsonl                # Message history (no tool results)
     ├── attachments/             # User-shared files
-    ├── scratch/                 # Your working directory
+    ├── scratch/                 # Suggested persistent working directory when the workspace is writable
     └── skills/                  # Channel-specific tools
+
+## Filesystem Guidance
+- Use ${workspacePath} for persistent bot state, memory, skills, attachments, and long-lived project files.
+- The active codebase may live somewhere else if the environment made ${workspacePath} read-only or unsuitable for cloning. Common temporary locations include \`/tmp/*\`.
+- If the user says a repo was cloned to a non-workspace path, treat that path as authoritative and work there instead of forcing everything back under ${workspacePath}.
+- Treat temporary locations such as \`/tmp\` as ephemeral unless the user asks you to copy results into persistent storage.
 
 ## Skills (Custom CLI Tools)
 You can create reusable CLI tools for recurring tasks (email, APIs, data processing, etc.).
@@ -304,7 +391,8 @@ ${memory}
 
 ## System Configuration Log
 Maintain ${workspacePath}/SYSTEM.md to log all environment modifications:
-- Installed packages (apk add, npm install, pip install)
+- Installed packages (apt-get install, npm install, pip install)
+- Installed packages (apt-get install, npm install, uv pip install)
 - Environment variables set
 - Config files modified (~/.gitconfig, cron jobs, etc.)
 - Skill dependencies installed
@@ -314,7 +402,7 @@ Update this file whenever you modify the environment. On fresh container, read i
 ## Log Queries (for older history)
 Format: \`{"date":"...","ts":"...","user":"...","userName":"...","text":"...","isBot":false}\`
 The log contains user messages and your final responses (not tool calls/results).
-${isDocker ? "Install jq: apk add jq" : ""}
+${isDocker ? "Install jq: apt-get update && apt-get install -y jq" : ""}
 
 \`\`\`bash
 # Recent messages
@@ -341,6 +429,23 @@ Each tool requires a "label" parameter (shown to user).
 function truncate(text: string, maxLen: number): string {
 	if (text.length <= maxLen) return text;
 	return `${text.substring(0, maxLen - 3)}...`;
+}
+
+function updateIndexedStreamPart(parts: Map<number, string>, index: number, value: string, mode: "set" | "append"): void {
+	const current = parts.get(index) || "";
+	parts.set(index, mode === "append" ? current + value : value);
+}
+
+function joinIndexedStreamParts(parts: Map<number, string>): string {
+	return Array.from(parts.entries())
+		.sort((a, b) => a[0] - b[0])
+		.map((entry) => entry[1])
+		.join("");
+}
+
+function formatStreamingPreview(text: string, maxLen: number): string {
+	if (text.length <= maxLen) return text;
+	return `${text.substring(0, maxLen)}\n\n…stream preview truncated, full response follows.`;
 }
 
 function extractToolResultText(result: unknown): string {
@@ -482,8 +587,17 @@ export function getOrCreateRunner(sandboxConfig: SandboxConfig, channelId: strin
  * Sets up the session and subscribes to events once.
  */
 function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDir: string): AgentRunner {
-	const executor = createExecutor(sandboxConfig);
-	const workspacePath = executor.getWorkspacePath(channelDir.replace(`/${channelId}`, ""));
+	const hostWorkspacePath = channelDir.replace(`/${channelId}`, "");
+	const hostRunCwd = join(channelDir, "scratch");
+	const defaultRunCwd = sandboxConfig.type === "docker" ? "/tmp" : hostRunCwd;
+
+	if (!existsSync(hostRunCwd)) {
+		mkdirSync(hostRunCwd, { recursive: true });
+	}
+
+	const executor = createExecutor(sandboxConfig, defaultRunCwd);
+	const workspacePath = executor.getWorkspacePath(hostWorkspacePath);
+	const runCwd = defaultRunCwd;
 
 	// Create tools
 	const tools = createMomTools(executor);
@@ -491,7 +605,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 	// Initial system prompt (will be updated each run with fresh memory/channels/users/skills)
 	const memory = getMemory(channelDir);
 	const skills = loadMomSkills(channelDir, workspacePath);
-	const systemPrompt = buildSystemPrompt(workspacePath, channelId, memory, sandboxConfig, [], [], skills);
+	const systemPrompt = buildSystemPrompt(workspacePath, channelId, runCwd, memory, sandboxConfig, [], [], skills);
 
 	// Create session manager and settings manager
 	// Use a fixed context.jsonl file per channel (not timestamped like coding-agent)
@@ -550,10 +664,21 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 		agent,
 		sessionManager,
 		settingsManager: settingsManager as any,
-		cwd: process.cwd(),
+		cwd: runCwd,
 		modelRegistry,
 		resourceLoader,
 		baseToolsOverride,
+	});
+
+	session.setSteeringMode(settingsManager.getSteeringMode());
+	session.setFollowUpMode(settingsManager.getFollowUpMode());
+
+	const buildBusyStatus = (): BusyStatus => ({
+		busyInputMode: settingsManager.getBusyInputMode(),
+		steeringMode: settingsManager.getSteeringMode(),
+		followUpMode: settingsManager.getFollowUpMode(),
+		pendingSteering: session.getSteeringMessages().length,
+		pendingFollowUp: session.getFollowUpMessages().length,
 	});
 
 	// Mutable per-run state - event handler references this
@@ -564,6 +689,8 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			enqueue(fn: () => Promise<void>, errorContext: string): void;
 			enqueueMessage(text: string, target: "main" | "thread", errorContext: string, doLog?: boolean): void;
 		} | null,
+		streaming: false,
+		steerQueue: Promise.resolve(),
 		pendingTools: new Map<string, { toolName: string; args: unknown; startTime: number }>(),
 		totalUsage: {
 			input: 0,
@@ -572,9 +699,13 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			cacheWrite: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
-		stopReason: "stop",
-		errorMessage: undefined as string | undefined,
-	};
+			stopReason: "stop",
+			errorMessage: undefined as string | undefined,
+			abortMeta: undefined as { reason: "stop" | "cancel"; cutoffMs: number } | undefined,
+			streamTextParts: new Map<number, string>(),
+			streamLastPreview: "",
+			streamLastEditAt: 0,
+		};
 
 	// Subscribe to events ONCE
 	session.subscribe(async (event) => {
@@ -595,7 +726,9 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			});
 
 			log.logToolStart(logCtx, agentEvent.toolName, label, agentEvent.args as Record<string, unknown>);
-			queue.enqueue(() => ctx.respond(`→ ${label}`, false), "tool label");
+			if (LIVE_PROGRESS_UPDATES) {
+				queue.enqueue(() => ctx.respond(`→ ${label}`, false), "tool label");
+			}
 		} else if (event.type === "tool_execution_end") {
 			const agentEvent = event as AgentEvent & { type: "tool_execution_end" };
 			const resultStr = extractToolResultText(agentEvent.result);
@@ -610,17 +743,60 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 				log.logToolSuccess(logCtx, agentEvent.toolName, durationMs, resultStr);
 			}
 
-			if (agentEvent.isError) {
+			if (agentEvent.isError && LIVE_PROGRESS_UPDATES) {
 				queue.enqueue(() => ctx.respond(`Error: ${truncate(resultStr, 200)}`, false), "tool error");
 			}
-		} else if (event.type === "message_start") {
-			const agentEvent = event as AgentEvent & { type: "message_start" };
-			if (agentEvent.message.role === "assistant") {
-				log.logResponseStart(logCtx);
-			}
-		} else if (event.type === "message_end") {
-			const agentEvent = event as AgentEvent & { type: "message_end" };
-			if (agentEvent.message.role === "assistant") {
+			} else if (event.type === "message_start") {
+				const agentEvent = event as AgentEvent & { type: "message_start" };
+				if (agentEvent.message.role === "assistant") {
+					runState.streamTextParts.clear();
+					runState.streamLastPreview = "";
+					runState.streamLastEditAt = 0;
+					log.logResponseStart(logCtx);
+				}
+			} else if (event.type === "message_update") {
+				if (!LIVE_PROGRESS_UPDATES) {
+					return;
+				}
+				const agentEvent = event as AgentEvent & { type: "message_update" };
+				if (agentEvent.message.role === "assistant") {
+					const messageEvent = agentEvent.assistantMessageEvent;
+					if (messageEvent.type === "text_start") {
+						updateIndexedStreamPart(runState.streamTextParts, messageEvent.contentIndex, "", "set");
+					} else if (messageEvent.type === "text_delta") {
+						updateIndexedStreamPart(runState.streamTextParts, messageEvent.contentIndex, messageEvent.delta, "append");
+					} else if (messageEvent.type === "text_end") {
+						updateIndexedStreamPart(runState.streamTextParts, messageEvent.contentIndex, messageEvent.content, "set");
+					}
+
+					if (
+						messageEvent.type === "text_start" ||
+						messageEvent.type === "text_delta" ||
+						messageEvent.type === "text_end"
+					) {
+						const streamText = joinIndexedStreamParts(runState.streamTextParts);
+						if (streamText.trim()) {
+							const preview = formatStreamingPreview(streamText, STREAM_PREVIEW_MAX_LENGTH);
+							const now = Date.now();
+							const deltaChars = Math.max(0, preview.length - runState.streamLastPreview.length);
+							const forceFlush = messageEvent.type === "text_end";
+							const firstFlush = runState.streamLastPreview.length === 0;
+							const intervalPassed = now - runState.streamLastEditAt >= STREAM_EDIT_INTERVAL_MS;
+							const changedEnough = deltaChars >= STREAM_MIN_CHARS_DELTA;
+							if (
+								preview !== runState.streamLastPreview &&
+								(forceFlush || firstFlush || intervalPassed || changedEnough)
+							) {
+								runState.streamLastPreview = preview;
+								runState.streamLastEditAt = now;
+								queue.enqueue(() => ctx.replaceMessage(preview), "stream update");
+							}
+						}
+					}
+				}
+			} else if (event.type === "message_end") {
+				const agentEvent = event as AgentEvent & { type: "message_end" };
+				if (agentEvent.message.role === "assistant") {
 				const assistantMsg = agentEvent.message as any;
 
 				if (assistantMsg.stopReason) {
@@ -655,22 +831,24 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 
 				const text = textParts.join("\n");
 
-				for (const thinking of thinkingParts) {
-					log.logThinking(logCtx, thinking);
-					const trace = truncate(thinking.trim(), 2200);
-					if (trace) {
-						queue.enqueue(() => ctx.replaceMessage(`Thinking trace:\n${trace}`), "thinking trace");
+					for (const thinking of thinkingParts) {
+						log.logThinking(logCtx, thinking);
+						const trace = truncate(thinking.trim(), 2200);
+						if (trace && LIVE_PROGRESS_UPDATES) {
+							queue.enqueue(() => ctx.respondInThread(`Thinking trace:\n${trace}`), "thinking trace");
+						}
+					}
+
+					if (text.trim()) {
+						log.logResponse(logCtx, text);
+						// Final response is still posted at end of run as the authoritative final text.
 					}
 				}
-
-				if (text.trim()) {
-					log.logResponse(logCtx, text);
-					// Final visible answer is posted at end of run; avoid interim duplicate-looking updates.
-				}
-			}
 		} else if (event.type === "auto_compaction_start") {
 			log.logInfo(`Auto-compaction started (reason: ${(event as any).reason})`);
-			queue.enqueue(() => ctx.respond("Compacting context...", false), "compaction start");
+			if (LIVE_PROGRESS_UPDATES) {
+				queue.enqueue(() => ctx.respond("Compacting context...", false), "compaction start");
+			}
 		} else if (event.type === "auto_compaction_end") {
 			const compEvent = event as any;
 			if (compEvent.result) {
@@ -681,18 +859,23 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 		} else if (event.type === "auto_retry_start") {
 			const retryEvent = event as any;
 			log.logWarning(`Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})`, retryEvent.errorMessage);
-			queue.enqueue(
-				() => ctx.respond(`Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})...`, false),
-				"retry",
-			);
+			if (LIVE_PROGRESS_UPDATES) {
+				queue.enqueue(
+					() => ctx.respond(`Retrying (${retryEvent.attempt}/${retryEvent.maxAttempts})...`, false),
+					"retry",
+				);
+			}
 		}
 	});
 
-	// Telegram message limit (~4096 chars, keep safety headroom)
-	const TELEGRAM_MAX_LENGTH = 3900;
-	const splitForTelegram = (text: string): string[] => {
-		if (text.length <= TELEGRAM_MAX_LENGTH) return [text];
-		const parts: string[] = [];
+		// Telegram message limit (~4096 chars, keep safety headroom)
+		const TELEGRAM_MAX_LENGTH = 3900;
+		const STREAM_PREVIEW_MAX_LENGTH = 3600;
+		const STREAM_EDIT_INTERVAL_MS = 140;
+		const STREAM_MIN_CHARS_DELTA = 8;
+		const splitForTelegram = (text: string): string[] => {
+			if (text.length <= TELEGRAM_MAX_LENGTH) return [text];
+			const parts: string[] = [];
 		let remaining = text;
 		let partNum = 1;
 		while (remaining.length > 0) {
@@ -735,6 +918,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			const systemPrompt = buildSystemPrompt(
 				workspacePath,
 				channelId,
+				runCwd,
 				memory,
 				sandboxConfig,
 				ctx.channels,
@@ -745,8 +929,19 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 
 			// Set up file upload function
 			setUploadFunction(async (filePath: string, title?: string) => {
-				const hostPath = translateToHostPath(filePath, channelDir, workspacePath, channelId);
-				await ctx.uploadFile(hostPath, title);
+				const resolvedPath = resolveExecutionPath(filePath, runCwd);
+				const resolvedUpload = await resolveUploadHostPath(
+					resolvedPath,
+					sandboxConfig,
+					channelDir,
+					workspacePath,
+					channelId,
+				);
+				try {
+					await ctx.uploadFile(resolvedUpload.hostPath, title);
+				} finally {
+					await resolvedUpload.cleanup();
+				}
 			});
 
 			// Reset per-run state
@@ -764,8 +959,14 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 				cacheWrite: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			};
-			runState.stopReason = "stop";
-			runState.errorMessage = undefined;
+				runState.stopReason = "stop";
+				runState.errorMessage = undefined;
+				runState.abortMeta = undefined;
+				runState.streaming = false;
+				runState.steerQueue = Promise.resolve();
+				runState.streamTextParts.clear();
+				runState.streamLastPreview = "";
+				runState.streamLastEditAt = 0;
 
 			// Create queue for this run
 			let queueChain = Promise.resolve();
@@ -800,53 +1001,33 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			log.logInfo(`Context sizes - system: ${systemPrompt.length} chars, memory: ${memory.length} chars`);
 			log.logInfo(`Channels: ${ctx.channels.length}, Users: ${ctx.users.length}`);
 
-			// Build user message with timestamp and username prefix
-			// Format: "[YYYY-MM-DD HH:MM:SS+HH:MM] [username]: message" so LLM knows when and who
-			const now = new Date();
-			const pad = (n: number) => n.toString().padStart(2, "0");
-			const offset = -now.getTimezoneOffset();
-			const offsetSign = offset >= 0 ? "+" : "-";
-			const offsetHours = pad(Math.floor(Math.abs(offset) / 60));
-			const offsetMins = pad(Math.abs(offset) % 60);
-			const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}${offsetSign}${offsetHours}:${offsetMins}`;
-			let userMessage = `[${timestamp}] [${ctx.message.userName || "unknown"}]: ${ctx.message.text}`;
-
-			const imageAttachments: ImageContent[] = [];
-			const nonImagePaths: string[] = [];
-
-			for (const a of ctx.message.attachments || []) {
-				const fullPath = `${workspacePath}/${a.local}`;
-				const mimeType = getImageMimeType(a.local);
-
-				if (mimeType && existsSync(fullPath)) {
-					try {
-						imageAttachments.push({
-							type: "image",
-							mimeType,
-							data: readFileSync(fullPath).toString("base64"),
-						});
-					} catch {
-						nonImagePaths.push(fullPath);
-					}
-				} else {
-					nonImagePaths.push(fullPath);
-				}
-			}
-
-			if (nonImagePaths.length > 0) {
-				userMessage += `\n\n<telegram_attachments>\n${nonImagePaths.join("\n")}\n</telegram_attachments>`;
-			}
+			const promptInput = buildUserPromptInput(workspacePath, {
+				userName: ctx.message.userName,
+				text: ctx.message.text,
+				ts: ctx.message.ts,
+				attachments: ctx.message.attachments || [],
+			});
 
 			// Debug: write context to last_prompt.jsonl
 			const debugContext = {
 				systemPrompt,
 				messages: session.messages,
-				newUserMessage: userMessage,
-				imageAttachmentCount: imageAttachments.length,
+				newUserMessage: promptInput.userMessage,
+				imageAttachmentCount: promptInput.imageAttachments.length,
 			};
 			await writeFile(join(channelDir, "last_prompt.jsonl"), JSON.stringify(debugContext, null, 2));
 
-			await session.prompt(userMessage, imageAttachments.length > 0 ? { images: imageAttachments } : undefined);
+			runState.streaming = true;
+			try {
+				await session.prompt(
+					promptInput.userMessage,
+					promptInput.imageAttachments.length > 0 ? { images: promptInput.imageAttachments } : undefined,
+				);
+			} finally {
+				runState.streaming = false;
+			}
+
+			await runState.steerQueue;
 
 			// Wait for queued messages
 			await queueChain;
@@ -860,7 +1041,7 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 					const errMsg = err instanceof Error ? err.message : String(err);
 					log.logWarning("Failed to post error message", errMsg);
 				}
-			} else {
+			} else if (!(runState.stopReason === "aborted" && runState.abortMeta)) {
 				// Final message update
 				const messages = session.messages;
 				const lastAssistant = messages.filter((m) => m.role === "assistant").pop();
@@ -918,13 +1099,68 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			// Clear run state
 			runState.ctx = null;
 			runState.logCtx = null;
-			runState.queue = null;
+				runState.queue = null;
+				runState.streaming = false;
+				runState.abortMeta = undefined;
+				runState.streamTextParts.clear();
+				runState.streamLastPreview = "";
+				runState.streamLastEditAt = 0;
 
 			return { stopReason: runState.stopReason, errorMessage: runState.errorMessage };
 		},
 
-		abort(): void {
+		enqueueWhileRunning(message: LiveUserMessage): { accepted: boolean; delivery?: "steer" | "followUp" } {
+			if (!runState.ctx || !runState.streaming) {
+				return { accepted: false };
+			}
+
+			const promptInput = buildUserPromptInput(workspacePath, message);
+			const delivery = settingsManager.getBusyInputMode();
+			log.logInfo(`[${channelId}] Queueing ${delivery} message for active run: ${truncate(message.text, 80)}`);
+
+			runState.steerQueue = runState.steerQueue
+				.then(() =>
+					session.prompt(promptInput.userMessage, {
+						streamingBehavior: delivery,
+						...(promptInput.imageAttachments.length > 0 ? { images: promptInput.imageAttachments } : {}),
+					}),
+				)
+				.catch((err) => {
+					const errMsg = err instanceof Error ? err.message : String(err);
+					log.logWarning(`[${channelId}] Failed to queue ${delivery} message`, errMsg);
+				});
+
+			return { accepted: true, delivery };
+		},
+
+		clearPendingMessages(): { steering: number; followUp: number } {
+			const cleared = session.clearQueue();
+			runState.steerQueue = Promise.resolve();
+			return { steering: cleared.steering.length, followUp: cleared.followUp.length };
+		},
+
+		abort(meta?: { reason: "stop" | "cancel"; cutoffMs: number }): void {
+			runState.abortMeta = meta;
 			session.abort();
+		},
+
+		getBusyStatus(): BusyStatus {
+			return buildBusyStatus();
+		},
+
+		setBusyInputMode(mode: "steer" | "followUp"): BusyStatus {
+			settingsManager.setBusyInputMode(mode);
+			return buildBusyStatus();
+		},
+
+		setSteeringMode(mode: "all" | "one-at-a-time"): BusyStatus {
+			session.setSteeringMode(mode);
+			return buildBusyStatus();
+		},
+
+		setFollowUpMode(mode: "all" | "one-at-a-time"): BusyStatus {
+			session.setFollowUpMode(mode);
+			return buildBusyStatus();
 		},
 
 		getModelStatus() {
@@ -996,6 +1232,77 @@ function createRunner(sandboxConfig: SandboxConfig, channelId: string, channelDi
 			return { ok: true, message: "Reasoning level reset to off" };
 		},
 	};
+}
+
+function resolveExecutionPath(path: string, runCwd: string): string {
+	if (isAbsolute(path)) return path;
+	return resolvePath(runCwd, path);
+}
+
+interface ResolvedUploadPath {
+	hostPath: string;
+	cleanup: () => Promise<void>;
+}
+
+async function resolveUploadHostPath(
+	executionPath: string,
+	sandboxConfig: SandboxConfig,
+	channelDir: string,
+	workspacePath: string,
+	channelId: string,
+): Promise<ResolvedUploadPath> {
+	if (sandboxConfig.type !== "docker") {
+		return { hostPath: executionPath, cleanup: async () => {} };
+	}
+
+	if (executionPath.startsWith("/workspace/")) {
+		const hostPath = translateToHostPath(executionPath, channelDir, workspacePath, channelId);
+		if (!existsSync(hostPath)) {
+			throw new Error(`File not found: ${executionPath}`);
+		}
+		return { hostPath, cleanup: async () => {} };
+	}
+
+	return copyFromDockerContainer(sandboxConfig.container, executionPath);
+}
+
+async function copyFromDockerContainer(container: string, containerPath: string): Promise<ResolvedUploadPath> {
+	const tempDir = await mkdtemp(join(tmpdir(), "mom-attach-"));
+	const fileName = basename(containerPath) || "attachment";
+	const hostPath = join(tempDir, fileName);
+
+	try {
+		await execLocalCommand("docker", ["cp", `${container}:${containerPath}`, hostPath]);
+	} catch (error) {
+		await rm(tempDir, { recursive: true, force: true });
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`Unable to attach '${containerPath}' from Docker container '${container}': ${message}`);
+	}
+
+	return {
+		hostPath,
+		cleanup: async () => {
+			await rm(tempDir, { recursive: true, force: true });
+		},
+	};
+}
+
+function execLocalCommand(command: string, args: string[]): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		let stderr = "";
+		child.stderr?.on("data", (chunk) => {
+			stderr += chunk.toString();
+		});
+		child.on("error", (err) => reject(err));
+		child.on("close", (code) => {
+			if (code === 0) {
+				resolve();
+				return;
+			}
+			reject(new Error(stderr.trim() || `Command failed with code ${code}`));
+		});
+	});
 }
 
 /**
